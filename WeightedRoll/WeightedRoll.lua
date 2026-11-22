@@ -914,7 +914,9 @@ function WR:CreateMinimapButton()
     border:SetPoint("TOPLEFT")
 
     b:SetScript("OnClick", function(_, button)
-        if button == "RightButton" then
+        if IsShiftKeyDown() then
+            WR:OpenOptions()
+        elseif button == "RightButton" then
             local f = WR.frame
             if f and f:IsShown() then f:Hide() else WR:ShowResults() end
         else
@@ -939,6 +941,7 @@ function WR:CreateMinimapButton()
         GameTooltip:AddLine("Your penalty: " .. (PenaltyText(PenaltyFor(Me())) or "none"), 1, 1, 1)
         GameTooltip:AddLine("|cff00ff00Left-click|r to roll for the group")
         GameTooltip:AddLine("|cff00ff00Right-click|r to show results")
+        GameTooltip:AddLine("|cff00ff00Shift-click|r to open options")
         GameTooltip:AddLine("|cff00ff00Drag|r to move")
         GameTooltip:Show()
     end)
@@ -949,19 +952,271 @@ function WR:CreateMinimapButton()
     if DB.hideMinimap then b:Hide() end
 end
 
+function WR:SetMinimapShown(shown)
+    DB.hideMinimap = not shown
+    if self.minimapButton then
+        if shown then self.minimapButton:Show() else self.minimapButton:Hide() end
+    end
+    self:RefreshOptions()
+end
+
+---------------------------------------------------------------------------
+-- Settings
+---------------------------------------------------------------------------
+
+-- Number settings, in the order the options panel shows them. The slider
+-- covers min..max; typing a number (or using the slash command) can go past
+-- max but never below min.
+local NUMBER_OPTIONS = {
+    { section = "Weighting" },
+    { key = "step", label = "Penalty per win", min = 0, max = 50,
+      tip = "Points each win subtracts from the winner's later rolls." },
+    { key = "cap", label = "Largest penalty", min = 0, max = 100,
+      tip = "A player's penalty never goes past this." },
+    { section = "Timing" },
+    { key = "timeout", label = "Wait when everyone has the addon", min = 1, max = 60, unit = "sec",
+      tip = "Seconds to collect rolls when nobody has to type /roll." },
+    { key = "wait", label = "Wait when someone types /roll", min = 1, max = 120, unit = "sec",
+      tip = "Seconds to collect rolls when someone has to /roll by hand." },
+    { section = "Results popup" },
+    { key = "fade", label = "Popup stays up", min = 0, max = 60, unit = "sec",
+      tip = "Seconds before it fades. 0 keeps it up until you close it." },
+}
+local OPTION_BY_KEY = {}
+for _, opt in ipairs(NUMBER_OPTIONS) do
+    if opt.key then OPTION_BY_KEY[opt.key] = opt end
+end
+
+-- Returns true if the value was accepted.
+function WR:SetOption(key, value)
+    local opt = OPTION_BY_KEY[key]
+    local n = tonumber(value)
+    if not opt or not n or n < opt.min then return false end
+    DB[key] = math.floor(n)
+    self:RefreshResults()
+    self:RefreshOptions()
+    return true
+end
+
+function WR:RestoreDefaultOptions()
+    for key in pairs(OPTION_BY_KEY) do DB[key] = DEFAULTS[key] end
+    self:SetMinimapShown(true)
+    self:RefreshResults()
+    self:RefreshOptions()
+end
+
+---------------------------------------------------------------------------
+-- Options panel (Esc > Options > AddOns > Weighted Roll)
+---------------------------------------------------------------------------
+
+StaticPopupDialogs["WEIGHTEDROLL_RESET"] = {
+    text = "Reset everyone's weights? This clears every penalty for the whole group.",
+    button1 = YES,
+    button2 = NO,
+    OnAccept = function() WR:ResetWeights() end,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+    preferredIndex = 3,
+}
+
+-- A label, a slider and a number box that stay in sync with DB[opt.key].
+local function CreateNumberRow(parent, opt)
+    local row = CreateFrame("Frame", nil, parent)
+    row:SetSize(600, 46)
+
+    local label = row:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+    label:SetPoint("TOPLEFT")
+    label:SetText(opt.label)
+
+    local slider = CreateFrame("Slider", nil, row)
+    slider:SetOrientation("HORIZONTAL")
+    slider:SetSize(220, 16)
+    slider:SetPoint("TOPLEFT", label, "BOTTOMLEFT", 4, -8)
+    slider:SetHitRectInsets(0, 0, -6, -6)
+    slider:SetMinMaxValues(opt.min, opt.max)
+    slider:SetValueStep(1)
+    if slider.SetObeyStepDragging then slider:SetObeyStepDragging(true) end
+    local track = slider:CreateTexture(nil, "BACKGROUND")
+    track:SetColorTexture(0, 0, 0, 0.6)
+    track:SetPoint("LEFT")
+    track:SetPoint("RIGHT")
+    track:SetHeight(6)
+    slider:SetThumbTexture("Interface\\Buttons\\UI-SliderBar-Button-Horizontal")
+    slider:GetThumbTexture():SetSize(32, 32)
+
+    local low = row:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+    low:SetPoint("TOPLEFT", slider, "BOTTOMLEFT", 0, -1)
+    low:SetText(opt.min)
+    local high = row:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+    high:SetPoint("TOPRIGHT", slider, "BOTTOMRIGHT", 0, -1)
+    high:SetText(opt.max)
+
+    local box = CreateFrame("EditBox", nil, row, "InputBoxTemplate")
+    box:SetSize(44, 20)
+    box:SetPoint("LEFT", slider, "RIGHT", 18, 0)
+    box:SetAutoFocus(false)
+    box:SetNumeric(true)
+    box:SetMaxLetters(4)
+    box:SetJustifyH("CENTER")
+
+    local unit = row:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    unit:SetPoint("LEFT", box, "RIGHT", 4, 0)
+    unit:SetText(opt.unit or "")
+
+    local tip = row:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    tip:SetPoint("LEFT", box, "RIGHT", 36, 0)
+    tip:SetWidth(250)
+    tip:SetJustifyH("LEFT")
+    tip:SetTextColor(0.7, 0.7, 0.7)
+    tip:SetText(opt.tip)
+
+    function row:Refresh()
+        local v = DB[opt.key]
+        self.updating = true
+        slider:SetValue(math.max(opt.min, math.min(opt.max, v)))
+        if not box:HasFocus() then box:SetText(tostring(v)) end
+        self.updating = false
+    end
+
+    slider:SetScript("OnValueChanged", function(_, value)
+        if row.updating then return end
+        WR:SetOption(opt.key, math.floor(value + 0.5))
+    end)
+
+    -- Typed values are applied when the box loses focus (Enter, Tab or a click elsewhere).
+    box:SetScript("OnEditFocusLost", function(self)
+        if not WR:SetOption(opt.key, self:GetText()) then
+            self:SetText(tostring(DB[opt.key]))
+        end
+        row:Refresh()
+    end)
+    box:SetScript("OnEnterPressed", box.ClearFocus)
+    box:SetScript("OnTabPressed", box.ClearFocus)
+    box:SetScript("OnEscapePressed", function(self)
+        self:SetText(tostring(DB[opt.key]))
+        self:ClearFocus()
+    end)
+
+    return row
+end
+
+local function CreateButton(parent, text, width, onClick)
+    local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+    b:SetSize(width, 22)
+    b:SetText(text)
+    b:SetScript("OnClick", onClick)
+    return b
+end
+
+function WR:CreateOptionsPanel()
+    local panel = CreateFrame("Frame")
+    panel.name = "Weighted Roll"
+    panel:Hide()
+    self.optionsPanel = panel
+    self.optionRows = {}
+
+    local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+    title:SetPoint("TOPLEFT", 16, -16)
+    local getMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
+    local version = getMeta and getMeta(ADDON_NAME, "Version")
+    title:SetText("Weighted Roll" .. (version and ("  |cff888888v" .. version .. "|r") or ""))
+
+    local intro = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    intro:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
+    intro:SetWidth(580)
+    intro:SetJustifyH("LEFT")
+    intro:SetText("Each roll uses the settings of the player who clicks Roll. "
+        .. "Changes take effect right away and are saved per character.")
+
+    local anchor = intro
+    for _, opt in ipairs(NUMBER_OPTIONS) do
+        if opt.section then
+            local header = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+            header:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", anchor == intro and 0 or -4, -18)
+            header:SetText(opt.section)
+            anchor = header
+        else
+            local row = CreateNumberRow(panel, opt)
+            row:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", anchor.isRow and 0 or 4, -10)
+            row.isRow = true
+            self.optionRows[#self.optionRows + 1] = row
+            anchor = row
+        end
+    end
+
+    local minimap = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
+    minimap:SetSize(26, 26)
+    minimap:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", -4, -6)
+    local minimapLabel = minimap:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+    minimapLabel:SetPoint("LEFT", minimap, "RIGHT", 2, 0)
+    minimapLabel:SetText("Show minimap button")
+    minimap:SetScript("OnClick", function(self) WR:SetMinimapShown(self:GetChecked() and true or false) end)
+    self.minimapCheck = minimap
+
+    local actions = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    actions:SetPoint("TOPLEFT", minimap, "BOTTOMLEFT", 0, -18)
+    actions:SetText("Actions")
+
+    local reset = CreateButton(panel, "Reset everyone's weights", 190, function()
+        StaticPopup_Show("WEIGHTEDROLL_RESET")
+    end)
+    reset:SetPoint("TOPLEFT", actions, "BOTTOMLEFT", 0, -10)
+
+    local show = CreateButton(panel, "Show results", 120, function() WR:ShowResults() end)
+    show:SetPoint("LEFT", reset, "RIGHT", 8, 0)
+
+    local defaults = CreateButton(panel, "Restore default settings", 180, function()
+        WR:RestoreDefaultOptions()
+    end)
+    defaults:SetPoint("LEFT", show, "RIGHT", 8, 0)
+
+    panel:SetScript("OnShow", function() WR:RefreshOptions() end)
+
+    -- Hooks the Settings window (and the older Interface Options window) call.
+    panel.OnRefresh = function() WR:RefreshOptions() end
+    panel.OnDefault = function() WR:RestoreDefaultOptions() end
+    panel.OnCommit = function() end
+    panel.refresh, panel.default, panel.okay = panel.OnRefresh, panel.OnDefault, panel.OnCommit
+
+    if Settings and Settings.RegisterCanvasLayoutCategory then
+        local category = Settings.RegisterCanvasLayoutCategory(panel, panel.name)
+        Settings.RegisterAddOnCategory(category)
+        self.optionsCategory = category
+    elseif InterfaceOptions_AddCategory then
+        InterfaceOptions_AddCategory(panel)
+    end
+end
+
+function WR:RefreshOptions()
+    if not self.optionsPanel or not self.optionsPanel:IsVisible() then return end
+    for _, row in ipairs(self.optionRows) do row:Refresh() end
+    self.minimapCheck:SetChecked(not DB.hideMinimap)
+end
+
+function WR:OpenOptions()
+    local category = self.optionsCategory
+    if category and Settings and Settings.OpenToCategory then
+        Settings.OpenToCategory(category.GetID and category:GetID() or category.ID)
+    elseif InterfaceOptionsFrame_OpenToCategory then
+        -- The old window only opens to the right page on the second call.
+        InterfaceOptionsFrame_OpenToCategory(self.optionsPanel)
+        InterfaceOptionsFrame_OpenToCategory(self.optionsPanel)
+    else
+        Print("Couldn't open the options window. Use /wr help for the slash commands.")
+    end
+end
+
 ---------------------------------------------------------------------------
 -- Slash commands
 ---------------------------------------------------------------------------
 
-local function SetNumber(key, value, min)
-    local n = tonumber(value)
-    if not n or n < min then
-        Print(key .. " must be a number >= " .. min .. ".")
-        return
+local function SetNumber(key, value)
+    if WR:SetOption(key, value) then
+        Print(key .. " set to " .. DB[key] .. ".")
+    else
+        Print(key .. " must be a number >= " .. OPTION_BY_KEY[key].min .. ".")
     end
-    DB[key] = math.floor(n)
-    Print(key .. " set to " .. DB[key] .. ".")
-    WR:RefreshResults()
 end
 
 SLASH_WEIGHTEDROLL1 = "/wroll"
@@ -974,24 +1229,18 @@ SlashCmdList.WEIGHTEDROLL = function(input)
         WR:ShowResults()
     elseif cmd == "reset" then
         WR:ResetWeights()
-    elseif cmd == "step" then
-        SetNumber("step", arg, 0)
-    elseif cmd == "cap" then
-        SetNumber("cap", arg, 0)
-    elseif cmd == "timeout" then
-        SetNumber("timeout", arg, 1)
-    elseif cmd == "wait" then
-        SetNumber("wait", arg, 1)
-    elseif cmd == "fade" then
-        SetNumber("fade", arg, 0)
+    elseif cmd == "options" or cmd == "config" then
+        WR:OpenOptions()
+    elseif OPTION_BY_KEY[cmd] then
+        SetNumber(cmd, arg)
     elseif cmd == "minimap" then
-        DB.hideMinimap = not DB.hideMinimap
-        if DB.hideMinimap then WR.minimapButton:Hide() else WR.minimapButton:Show() end
+        WR:SetMinimapShown(DB.hideMinimap)
         Print("Minimap button " .. (DB.hideMinimap and "hidden" or "shown") .. ".")
     else
         Print("Commands:")
         Print("/wr  or  /wr roll - roll for the group")
         Print("/wr show - show the results window")
+        Print("/wr options - open the options panel (also in Esc > Options > AddOns)")
         Print("/wr reset - reset everyone's weights (synced to the group)")
         Print("/wr step <n> - penalty added per win (now " .. DB.step .. ")")
         Print("/wr cap <n> - largest possible penalty (now " .. DB.cap .. ")")
@@ -1034,6 +1283,7 @@ WR:SetScript("OnEvent", function(self, event, ...)
         self:UnregisterEvent("ADDON_LOADED")
     elseif event == "PLAYER_LOGIN" then
         self:CreateMinimapButton()
+        self:CreateOptionsPanel()
         self:HookEditMode()
     elseif event == "PLAYER_ENTERING_WORLD" then
         -- Give the default channels a moment to join first.

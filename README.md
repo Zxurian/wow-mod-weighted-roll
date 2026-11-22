@@ -10,8 +10,8 @@ A **WoW: Forever** addon (interface 16001) that rolls for the whole group with o
 4. **Only a player's first `/roll` counts.** A roll with a different range (like `/roll 50`) is ignored, and the addon asks that player to use a plain `/roll`. Rolls made before the request or by players who aren't in the round are ignored.
 5. The clicker's addon waits 10 seconds when everyone has the addon, or 20 seconds when someone has to type `/roll` (it finishes early once everyone has rolled). Then it:
    - **Posts the results to party/raid chat:** the winner, every score with the roll and penalty behind it (e.g. `Bob 67 (87-20)`), and anyone who didn't roll.
-   - **Shows a popup** with the same details plus everyone's penalty for the next roll. It stays up for 10 seconds, then fades out (change this with `/wr fade`). Hovering over it keeps it open.
-6. **Weighting:** each win adds a 10-point penalty to the winner's later rolls (`0` → `-10` → `-20` …). The largest penalty is `-90`.
+   - **Shows a popup** with the same details plus everyone's penalty for the next roll. It stays up for 10 seconds, then fades out (change this in the options). Hovering over it keeps it open.
+6. **Weighting:** each win adds a 10-point penalty to the winner's later rolls (`0` → `-10` → `-20` …). The largest penalty is `-90`. Both numbers can be changed in the options.
 7. **Shared level removed:** when everyone in the group is down at least one level, that level comes off everyone.
 8. **Ties:** only a tie for the highest score matters. The tied players automatically re-roll (players without the addon are asked to `/roll` again) until one wins, and the popup and chat show every tie-break round. If it's still tied after 5 re-rolls, there's no winner. Ties lower down are ignored.
 9. **Weights last as long as you're in the group.** Leaving clears your weight, and players who join partway through get the current weights automatically. Anyone with the addon can be the next clicker.
@@ -32,15 +32,21 @@ On roll 5 everyone reached at least -10, so -10 was removed from everyone.
 
 Copy the `WeightedRoll` folder into `World of Warcraft/_forever_/Interface/AddOns/`, then restart the game (`/reload` may not pick up a new addon).
 
+## Options
+
+Open the options panel from **Esc > Options > AddOns > Weighted Roll**, by shift-clicking the minimap button, or with `/wr options`. It has a slider and number box for each setting below, a checkbox for the minimap button, and buttons to reset everyone's weights, show the results, and restore the default settings. Changes take effect right away and are saved per character. Each roll uses the settings of the player who clicks Roll.
+
 ## Controls
 
 | Action | Effect |
 |---|---|
 | Left-click minimap button | Roll for the group |
 | Right-click minimap button | Show the last results again |
+| Shift-click minimap button | Open the options |
 | Drag minimap button | Move it around the minimap |
 | `/wr` or `/wr roll` | Roll for the group |
 | `/wr show` | Show the last results again |
+| `/wr options` | Open the options panel |
 | `/wr reset` | Reset all weights for the whole group |
 | `/wr step <n>` | Penalty added per win (default 10) |
 | `/wr cap <n>` | Largest possible penalty (default 90) |
