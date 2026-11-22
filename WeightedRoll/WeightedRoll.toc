@@ -2,7 +2,7 @@
 ## Title: Weighted Roll
 ## Notes: One click has your whole group /roll (addon or not), collects the results, and subtracts a penalty from each winner's later rolls.
 ## Author: zxurian
-## Version: 2.1.1
+## Version: 2.2.0
 ## SavedVariables: WeightedRollDB
 ## IconTexture: Interface\Buttons\UI-GroupLoot-Dice-Up
 

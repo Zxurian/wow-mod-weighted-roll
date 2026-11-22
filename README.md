@@ -10,7 +10,7 @@ A **WoW: Forever** addon (interface 16001) that rolls for the whole group with o
 4. **Only a player's first `/roll` counts.** A roll with a different range (like `/roll 50`) is ignored, and the addon asks that player to use a plain `/roll`. Rolls made before the request or by players who aren't in the round are ignored.
 5. The clicker's addon waits 10 seconds when everyone has the addon, or 20 seconds when someone has to type `/roll` (it finishes early once everyone has rolled). Then it:
    - **Posts the results to party/raid chat:** the winner, every score with the roll and penalty behind it (e.g. `Bob 67 (87-20)`), and anyone who didn't roll.
-   - **Shows a popup** with the same details plus everyone's penalty for the next roll. It stays up for 10 seconds, then fades out. Hovering over it keeps it open.
+   - **Shows a popup** with the same details plus everyone's penalty for the next roll. It stays up for 10 seconds, then fades out (change this with `/wr fade`). Hovering over it keeps it open.
 6. **Weighting:** each win adds a 10-point penalty to the winner's later rolls (`0` → `-10` → `-20` …). The largest penalty is `-90`.
 7. **Shared level removed:** when everyone in the group is down at least one level, that level comes off everyone.
 8. **Ties:** only a tie for the highest score matters. The tied players automatically re-roll (players without the addon are asked to `/roll` again) until one wins, and the popup and chat show every tie-break round. If it's still tied after 5 re-rolls, there's no winner. Ties lower down are ignored.
@@ -46,7 +46,9 @@ Copy the `WeightedRoll` folder into `World of Warcraft/_forever_/Interface/AddOn
 | `/wr cap <n>` | Largest possible penalty (default 90) |
 | `/wr timeout <sec>` | Seconds to wait when everyone has the addon (default 10) |
 | `/wr wait <sec>` | Seconds to wait when someone has to type `/roll` (default 20) |
+| `/wr fade <sec>` | Seconds the results popup stays up before fading, `0` = until closed (default 10) |
 | `/wr minimap` | Show/hide the minimap button |
+| Drag results popup | Move it (also movable in Edit Mode, where it shows highlighted) |
 
 ## Notes
 

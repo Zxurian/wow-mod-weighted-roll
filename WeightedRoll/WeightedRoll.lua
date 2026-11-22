@@ -15,7 +15,6 @@ local PREFIX = "WRoll"          -- addon message prefix (max 16 chars)
 local PROTO = "2"               -- protocol version, bumped on breaking changes
 local ROLL_MAX = 100            -- everyone does a plain /roll (1-100)
 local PENDING_TTL = 30          -- seconds a client waits for its own roll to show in chat
-local POPUP_TIME = 10           -- seconds the results popup stays fully visible
 local FADE_TIME = 1.5           -- seconds it takes to fade out
 local MAX_TIEBREAKS = 5         -- give up after this many tied re-rolls in a row
 
@@ -24,6 +23,7 @@ local DEFAULTS = {
     cap = 90,         -- largest penalty a player can have
     timeout = 10,     -- seconds the initiator waits when everyone has the addon
     wait = 20,        -- seconds it waits when someone has to type /roll themselves
+    fade = 10,        -- seconds the results popup stays up before fading (0 = never)
     minimapAngle = 225,
     hideMinimap = false,
 }
@@ -668,14 +668,17 @@ end
 function WR:CreateResultsFrame()
     local f = CreateFrame("Frame", "WeightedRollFrame", UIParent, BACKDROP_TEMPLATE)
     f:SetSize(300, 340)
-    f:SetPoint("TOP", 0, -140)
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
     f:EnableMouse(true)
     f:RegisterForDrag("LeftButton")
     f:SetScript("OnDragStart", f.StartMoving)
-    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    f:SetScript("OnDragStop", function() WR:SaveResultsPosition() end)
     f:SetClampedToScreen(true)
+    -- The position lives in WeightedRollDB, not the client's layout cache.
+    if f.SetDontSavePosition then f:SetDontSavePosition(true) end
+    self.frame = f
+    self:ApplyResultsPosition()
     if f.SetBackdrop then
         f:SetBackdrop({
             bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
@@ -708,16 +711,43 @@ function WR:CreateResultsFrame()
     text:SetJustifyV("TOP")
     f.text, f.child = text, child
 
-    -- Visible for POPUP_TIME seconds, then fades out. Hovering keeps it up.
+    -- Edit Mode overlay: a blue highlight like Blizzard's own frames get.
+    -- Dragging it moves the popup.
+    local edit = CreateFrame("Frame", nil, f)
+    edit:SetAllPoints()
+    edit:SetFrameLevel(f:GetFrameLevel() + 20)
+    edit:EnableMouse(true)
+    edit:RegisterForDrag("LeftButton")
+    edit:SetScript("OnDragStart", function() f:StartMoving() end)
+    edit:SetScript("OnDragStop", function() WR:SaveResultsPosition() end)
+    local tint = edit:CreateTexture(nil, "BACKGROUND")
+    tint:SetPoint("TOPLEFT", 6, -6)
+    tint:SetPoint("BOTTOMRIGHT", -6, 6)
+    tint:SetColorTexture(0.25, 0.6, 1, 0.3)
+    edit.tint = tint
+    local label = edit:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
+    label:SetPoint("CENTER")
+    label:SetText("Weighted Roll\nResults")
+    edit:SetScript("OnEnter", function() tint:SetColorTexture(0.25, 0.6, 1, 0.5) end)
+    edit:SetScript("OnLeave", function() tint:SetColorTexture(0.25, 0.6, 1, 0.3) end)
+    edit:Hide()
+    f.editOverlay = edit
+
+    -- Visible for DB.fade seconds, then fades out. Hovering keeps it up, and
+    -- so does Edit Mode. A fade of 0 keeps it up until it's closed.
     f:SetScript("OnUpdate", function(self, elapsed)
+        if WR.editMode or DB.fade <= 0 then
+            self:SetAlpha(1)
+            return
+        end
         if self:IsMouseOver() then
             self.shownFor = 0
             self:SetAlpha(1)
             return
         end
         self.shownFor = (self.shownFor or 0) + elapsed
-        if self.shownFor > POPUP_TIME then
-            local alpha = 1 - (self.shownFor - POPUP_TIME) / FADE_TIME
+        if self.shownFor > DB.fade then
+            local alpha = 1 - (self.shownFor - DB.fade) / FADE_TIME
             if alpha <= 0 then
                 self:Hide()
             else
@@ -726,8 +756,52 @@ function WR:CreateResultsFrame()
         end
     end)
 
-    self.frame = f
     return f
+end
+
+function WR:ApplyResultsPosition()
+    local f, pos = self.frame, DB.popupPos
+    f:ClearAllPoints()
+    if pos then
+        f:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4])
+    else
+        f:SetPoint("TOP", UIParent, "TOP", 0, -140)
+    end
+end
+
+function WR:SaveResultsPosition()
+    local f = self.frame
+    f:StopMovingOrSizing()
+    local point, _, relPoint, x, y = f:GetPoint(1)
+    DB.popupPos = { point, relPoint, x, y }
+end
+
+-- Blizzard's Edit Mode has no addon API, but it fires these callbacks. While
+-- it's open the popup stays up with a highlight so it can be dragged around.
+function WR:OnEditModeEnter()
+    local f = self.frame or self:CreateResultsFrame()
+    self.editMode = true
+    f.shownBeforeEdit = f:IsShown()
+    f.editOverlay:Show()
+    if not f:IsShown() then self:ShowResults() end
+end
+
+function WR:OnEditModeExit()
+    self.editMode = false
+    local f = self.frame
+    if not f then return end
+    f.editOverlay:Hide()
+    if f.shownBeforeEdit and f:IsShown() then
+        f.shownFor = 0 -- restart the fade countdown
+    else
+        f:Hide()
+    end
+end
+
+function WR:HookEditMode()
+    if not (EventRegistry and EventRegistry.RegisterCallback) then return end
+    EventRegistry:RegisterCallback("EditMode.Enter", function() WR:OnEditModeEnter() end, WR)
+    EventRegistry:RegisterCallback("EditMode.Exit", function() WR:OnEditModeExit() end, WR)
 end
 
 function WR:ShowResults()
@@ -908,6 +982,8 @@ SlashCmdList.WEIGHTEDROLL = function(input)
         SetNumber("timeout", arg, 1)
     elseif cmd == "wait" then
         SetNumber("wait", arg, 1)
+    elseif cmd == "fade" then
+        SetNumber("fade", arg, 0)
     elseif cmd == "minimap" then
         DB.hideMinimap = not DB.hideMinimap
         if DB.hideMinimap then WR.minimapButton:Hide() else WR.minimapButton:Show() end
@@ -921,7 +997,9 @@ SlashCmdList.WEIGHTEDROLL = function(input)
         Print("/wr cap <n> - largest possible penalty (now " .. DB.cap .. ")")
         Print("/wr timeout <sec> - wait for rolls when everyone has the addon (now " .. DB.timeout .. ")")
         Print("/wr wait <sec> - wait for rolls when someone has to /roll by hand (now " .. DB.wait .. ")")
+        Print("/wr fade <sec> - seconds the results popup stays up, 0 = until closed (now " .. DB.fade .. ")")
         Print("/wr minimap - show/hide the minimap button")
+        Print("Move the results popup by dragging it, or in Edit Mode.")
     end
 end
 
@@ -956,6 +1034,7 @@ WR:SetScript("OnEvent", function(self, event, ...)
         self:UnregisterEvent("ADDON_LOADED")
     elseif event == "PLAYER_LOGIN" then
         self:CreateMinimapButton()
+        self:HookEditMode()
     elseif event == "PLAYER_ENTERING_WORLD" then
         -- Give the default channels a moment to join first.
         C_Timer.After(5, function()
