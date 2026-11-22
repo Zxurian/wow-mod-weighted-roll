@@ -47,9 +47,6 @@ Copy the `WeightedRoll` folder into `World of Warcraft/_forever_/Interface/AddOn
 | `/wr timeout <sec>` | Seconds to wait when everyone has the addon (default 10) |
 | `/wr wait <sec>` | Seconds to wait when someone has to type `/roll` (default 20) |
 | `/wr minimap` | Show/hide the minimap button |
-| `/wr debug` | Turn debug output on/off (shows the rolls and addon messages the addon sees) |
-| `/wr log` | Open the debug log in a copyable window (Ctrl+A, Ctrl+C) |
-| `/wr clearlog` | Empty the debug log |
 
 ## Notes
 

@@ -58,81 +58,6 @@ local function Print(msg)
     DEFAULT_CHAT_FRAME:AddMessage("|cff33ff99Weighted Roll|r: " .. msg)
 end
 
--- Diagnostics, only shown after /wr debug. Pipes are doubled so color codes
--- and links show as raw text.
-local function Debug(...)
-    if not (WeightedRollDB and WeightedRollDB.debug) then return end
-    local parts = {}
-    for i = 1, select("#", ...) do
-        local v = select(i, ...)
-        if issecretvalue ~= nil and issecretvalue(v) then
-            v = "<secret>"
-        else
-            v = tostring(v):gsub("|", "||")
-        end
-        parts[#parts + 1] = v
-    end
-    local line = table.concat(parts, " ")
-    DEFAULT_CHAT_FRAME:AddMessage("|cffff9900WR debug|r: " .. line)
-    -- Also kept (raw, without doubled pipes) for the /wr log copy window and SavedVariables.
-    local log = WeightedRollDB.debugLog or {}
-    WeightedRollDB.debugLog = log
-    log[#log + 1] = date("%H:%M:%S ") .. line:gsub("||", "|")
-    while #log > 300 do table.remove(log, 1) end
-end
-
--- A window with the debug log in a text box, so it can be copied (Ctrl+A, Ctrl+C).
-local function ShowLogWindow()
-    local f = WeightedRollLogFrame
-    if not f then
-        f = CreateFrame("Frame", "WeightedRollLogFrame", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
-        f:SetSize(600, 400)
-        f:SetPoint("CENTER")
-        f:SetFrameStrata("DIALOG")
-        f:SetMovable(true)
-        f:EnableMouse(true)
-        f:RegisterForDrag("LeftButton")
-        f:SetScript("OnDragStart", f.StartMoving)
-        f:SetScript("OnDragStop", f.StopMovingOrSizing)
-        if f.SetBackdrop then
-            f:SetBackdrop({
-                bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-                edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-                tile = true, tileSize = 32, edgeSize = 32,
-                insets = { left = 11, right = 12, top = 12, bottom = 11 },
-            })
-        end
-        tinsert(UISpecialFrames, "WeightedRollLogFrame")
-
-        local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-        title:SetPoint("TOP", 0, -16)
-        title:SetText("Weighted Roll debug log - Ctrl+A, Ctrl+C to copy")
-
-        local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
-        close:SetPoint("TOPRIGHT", -6, -6)
-
-        local scroll = CreateFrame("ScrollFrame", "WeightedRollLogScroll", f, "UIPanelScrollFrameTemplate")
-        scroll:SetPoint("TOPLEFT", 20, -40)
-        scroll:SetPoint("BOTTOMRIGHT", -38, 18)
-
-        local edit = CreateFrame("EditBox", nil, scroll)
-        edit:SetMultiLine(true)
-        edit:SetAutoFocus(false)
-        edit:SetFontObject(ChatFontNormal)
-        edit:SetWidth(540)
-        edit:SetScript("OnEscapePressed", function() f:Hide() end)
-        scroll:SetScrollChild(edit)
-        f.edit = edit
-    end
-    local log = WeightedRollDB.debugLog or {}
-    -- Double the pipes so color codes and links show as raw text instead of rendering.
-    local text = #log > 0 and table.concat(log, "\n") or "(empty - turn on /wr debug and roll first)"
-    f.edit:SetText((text:gsub("|", "||")))
-    f:Show()
-    f.edit:SetFocus()
-    f.edit:HighlightText()
-end
-
 -- Character names on WoW: Forever are "<first> <last>". Everything is keyed by
 -- that whole name, the way roll messages and addon message senders write it
 -- ("Gwynn Ataraxia"). The unit functions return the two parts separately
@@ -418,11 +343,6 @@ end
 function WR:StartRound(roster, rounds)
     local id = string.format("%d%03d", GetServerTime(), math.random(0, 999))
     self.session = { id = id, roster = roster, results = {}, rounds = rounds, warned = {} }
-    if WeightedRollDB.debug then
-        local names = {}
-        for name in pairs(roster) do names[#names + 1] = name end
-        Debug("start round", id, "roster:", table.concat(names, ", "), "me:", Me(), "pattern:", ROLL_PATTERN)
-    end
 
     local manual = {}
     if not IsInGroup() then
@@ -470,8 +390,6 @@ end
 -- everyone has rolled.
 function WR:RecordResult(id, name, roll)
     local s = self.session
-    Debug("record", id, name, roll, "session:", s and s.id, "in roster:", s and s.roster[name] and "yes" or "no",
-        "already:", s and s.results[name] and "yes" or "no")
     if not s or s.id ~= id or not roll or not s.roster[name] or s.results[name] then return end
     local penalty = PenaltyFor(name)
     s.results[name] = { roll = roll, penalty = penalty, score = roll - penalty }
@@ -643,7 +561,6 @@ end
 function WR:OnAddonMessage(prefix, msg, channel, sender)
     if prefix ~= PREFIX or channel ~= "CHANNEL" or IsSecret(msg) or IsSecret(sender) then return end
     sender = FullName(sender)
-    Debug("addon msg from", sender, ":", msg)
     if not GetRoster()[sender] then return end -- strangers can join a custom channel; ignore them
     self.hasAddon[sender] = true
     local cmd, a, b, c, d = strsplit("\t", msg)
@@ -713,13 +630,10 @@ function WR:OnAddonMessage(prefix, msg, channel, sender)
 end
 
 function WR:OnSystemMessage(msg)
-    Debug("system msg:", msg, IsSecret(msg) and "(secret)" or "")
     if IsSecret(msg) or not ROLL_PATTERN then return end
     local name, roll, lo, hi = msg:match(ROLL_PATTERN)
-    Debug("  parsed:", name, roll, lo, hi)
     if not name then return end
     name = FullName(name)
-    Debug("  as:", name)
     roll, lo, hi = tonumber(roll), tonumber(lo), tonumber(hi)
 
     -- We started this roll: count any group member's /roll, addon or not.
@@ -994,14 +908,6 @@ SlashCmdList.WEIGHTEDROLL = function(input)
         SetNumber("timeout", arg, 1)
     elseif cmd == "wait" then
         SetNumber("wait", arg, 1)
-    elseif cmd == "log" then
-        ShowLogWindow()
-    elseif cmd == "clearlog" then
-        DB.debugLog = nil
-        Print("Debug log cleared.")
-    elseif cmd == "debug" then
-        DB.debug = not DB.debug
-        Print("Debug output " .. (DB.debug and "on" or "off") .. ".")
     elseif cmd == "minimap" then
         DB.hideMinimap = not DB.hideMinimap
         if DB.hideMinimap then WR.minimapButton:Hide() else WR.minimapButton:Show() end
@@ -1016,8 +922,6 @@ SlashCmdList.WEIGHTEDROLL = function(input)
         Print("/wr timeout <sec> - wait for rolls when everyone has the addon (now " .. DB.timeout .. ")")
         Print("/wr wait <sec> - wait for rolls when someone has to /roll by hand (now " .. DB.wait .. ")")
         Print("/wr minimap - show/hide the minimap button")
-        Print("/wr debug - turn debug output on/off")
-        Print("/wr log - open the debug log to copy it")
     end
 end
 
@@ -1045,6 +949,7 @@ WR:SetScript("OnEvent", function(self, event, ...)
         DB.wins = DB.wins or {}
         if DB.floor ~= nil and DB.timeout == 5 then DB.timeout = 10 end -- version 1's default
         DB.base, DB.floor = nil, nil -- settings from version 1
+        DB.debug, DB.debugLog = nil, nil -- debug log from version 2.1.0
         RegisterAddonMessagePrefix(PREFIX)
         BuildRollPattern()
         InstallChatFilters()
