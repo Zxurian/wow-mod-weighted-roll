@@ -1,26 +1,29 @@
 -- Weighted Roll
 -- One player clicks the minimap button; every group member running the addon
--- does their own real /roll and reports the result back to that player.
--- All addon traffic goes over a hidden custom chat channel shared by the group. The first roll
--- is a normal 1-100. Every win shrinks the winner's range on later rolls
--- (1-100 -> 1-90 -> 1-80 ...). Once every group member is down at least one
--- level, that shared level is removed from everyone. A player keeps their
--- weight for as long as they stay in the group; leaving the group clears it.
+-- does their own real /roll (1-100) and reports the result back to that player.
+-- Group members without the addon type /roll themselves; the clicker's addon
+-- reads their roll from chat. All addon traffic goes over a hidden custom chat
+-- channel shared by the group. Every win gives the winner a penalty that is
+-- subtracted from their later rolls (0 -> -10 -> -20 ...). Once every group
+-- member is down at least one level, that shared level is removed from
+-- everyone. A player keeps their weight for as long as they stay in the group;
+-- leaving the group clears it.
 
 local ADDON_NAME = ...
 
 local PREFIX = "WRoll"          -- addon message prefix (max 16 chars)
-local PROTO = "1"               -- protocol version, bumped on breaking changes
+local PROTO = "2"               -- protocol version, bumped on breaking changes
+local ROLL_MAX = 100            -- everyone does a plain /roll (1-100)
 local PENDING_TTL = 30          -- seconds a client waits for its own roll to show in chat
 local POPUP_TIME = 10           -- seconds the results popup stays fully visible
 local FADE_TIME = 1.5           -- seconds it takes to fade out
 local MAX_TIEBREAKS = 5         -- give up after this many tied re-rolls in a row
 
 local DEFAULTS = {
-    base = 100,       -- unweighted roll range (1-base)
-    step = 10,        -- range lost per win
-    floor = 10,       -- smallest range a player can be reduced to
-    timeout = 5,      -- seconds the initiator waits for results
+    step = 10,        -- penalty added per win
+    cap = 90,         -- largest penalty a player can have
+    timeout = 10,     -- seconds the initiator waits when everyone has the addon
+    wait = 20,        -- seconds it waits when someone has to type /roll themselves
     minimapAngle = 225,
     hideMinimap = false,
 }
@@ -30,6 +33,8 @@ local WR = CreateFrame("Frame")  -- event frame + namespace
 WR.answered = {}                 -- request ids this client has already rolled for
 WR.incoming = {}                 -- message id -> { [name] = { wins, max } } from PEN/STA
 WR.syncAnswered = {}             -- HEY ids someone already answered
+WR.hasAddon = {}                 -- group members we've heard from over the hidden channel
+WR.protoWarned = {}              -- senders already warned about a version mismatch
 
 ---------------------------------------------------------------------------
 -- API compatibility (retail + every classic flavor)
@@ -113,9 +118,9 @@ local function GetRoster()
     return roster, complete
 end
 
-local function MaxFor(name)
-    local wins = DB.wins[name] or 0
-    return math.max(DB.floor, DB.base - wins * DB.step)
+-- Points subtracted from this player's roll.
+local function PenaltyFor(name)
+    return math.min((DB.wins[name] or 0) * DB.step, DB.cap)
 end
 
 ---------------------------------------------------------------------------
@@ -212,14 +217,14 @@ local function Send(msg)
     return Enum ~= nil and Enum.SendAddonMessageResult ~= nil and result == Enum.SendAddonMessageResult.Success
 end
 
--- Sends the weights of everyone in `roster` as "name:wins:max" entries, split
+-- Sends the weights of everyone in `roster` as "name:wins" entries, split
 -- into as many messages as needed. The last message has more = "0".
 local function SendWeights(cmd, id, roster)
     local chunks, chunk = {}, ""
     for name in pairs(roster) do
         local wins = DB.wins[name] or 0
         if wins > 0 then
-            local entry = name .. ":" .. wins .. ":" .. MaxFor(name)
+            local entry = name .. ":" .. wins
             if chunk ~= "" and #chunk + #entry + 1 > 200 then
                 chunks[#chunks + 1] = chunk
                 chunk = ""
@@ -236,8 +241,8 @@ end
 
 local function ParseWeights(str, into)
     for entry in (str or ""):gmatch("[^,]+") do
-        local name, wins, max = entry:match("^([^:]+):(%d+):(%d+)$")
-        if name then into[name] = { wins = tonumber(wins), max = tonumber(max) } end
+        local name, wins = entry:match("^([^:]+):(%d+)")
+        if name then into[name] = { wins = tonumber(wins) } end
     end
 end
 
@@ -308,23 +313,31 @@ function WR:StartRoll()
         self:StartRound({ [Me()] = true }, {})
         return
     end
-    if not self:ChannelID() then
-        self:UpdateChannel()
-        Print("Still joining the hidden Weighted Roll channel. Try again in a moment.")
-        return
-    end
+    if not self:ChannelID() then self:UpdateChannel() end
     if self:StartRound(GetRoster(), {}) then Print("Rolling for the group...") end
 end
 
+-- Group members in `roster` we haven't heard from over the hidden channel.
+-- They have to type /roll themselves.
+function WR:WithoutAddon(roster)
+    local list = {}
+    for name in pairs(roster) do
+        if name ~= Me() and not self.hasAddon[name] then list[#list + 1] = name end
+    end
+    table.sort(list)
+    return list
+end
+
 -- One round of rolling. The first round is the whole group; a tie-break round
--- is only the players tied for the highest roll. `rounds` holds the finished
+-- is only the players tied for the highest score. `rounds` holds the finished
 -- earlier rounds so the final results can show all of them.
 function WR:StartRound(roster, rounds)
     local id = string.format("%d%03d", GetServerTime(), math.random(0, 999))
-    self.session = { id = id, roster = roster, results = {}, rounds = rounds }
+    self.session = { id = id, roster = roster, results = {}, rounds = rounds, warned = {} }
 
+    local manual = {}
     if not IsInGroup() then
-        self:DoRoll(id, Me(), MaxFor(Me()))
+        self:DoRoll(id, Me())
     else
         -- Only tie-breaks name who rolls; an empty list means everyone.
         local only = ""
@@ -337,22 +350,44 @@ function WR:StartRound(roster, rounds)
         -- channel arrive in order, so PEN always lands before REQ.
         -- Always the whole group's weights, even for a tie-break, since every
         -- receiver adopts this list as the group's weights.
-        if not SendWeights("PEN", id, (GetRoster()))
-            or not Send("REQ\t" .. id .. "\t" .. DB.base .. "\t" .. PROTO .. "\t" .. only) then
-            self.session = nil
-            Print("|cffff8000Couldn't send the roll request over the hidden channel.|r")
-            return false
+        -- Our own copy of REQ comes back to us and makes us roll too.
+        local sent = SendWeights("PEN", id, (GetRoster()))
+            and Send("REQ\t" .. id .. "\t" .. ROLL_MAX .. "\t" .. PROTO .. "\t" .. only)
+        if sent then
+            manual = self:WithoutAddon(roster)
+        else
+            -- Fall back to reading everyone's /roll from chat.
+            Print("|cffff8000Couldn't reach the other addons over the hidden channel. Everyone will need to /roll.|r")
+            for name in pairs(roster) do
+                if name ~= Me() then manual[#manual + 1] = name end
+            end
+            table.sort(manual)
+            if roster[Me()] then self:DoRoll(id, Me()) end
         end
     end
 
-    C_Timer.After(DB.timeout, function() WR:Finish(id) end)
+    if #manual > 0 then
+        local names = {}
+        for i, name in ipairs(manual) do names[i] = Short(name) end
+        self:SayList(string.format("[Weighted Roll] %s! Type /roll now (%ds):",
+            #rounds > 0 and "Tie-break" or "Rolling", DB.wait), names)
+    end
+
+    C_Timer.After(#manual > 0 and DB.wait or DB.timeout, function() WR:Finish(id) end)
     return true
 end
 
-function WR:RecordResult(id, name, roll, lo, hi)
+-- Only a player's first roll in a round counts. Ends the round early once
+-- everyone has rolled.
+function WR:RecordResult(id, name, roll)
     local s = self.session
-    if not s or s.id ~= id or not roll then return end
-    s.results[name] = { roll = roll, min = lo, max = hi }
+    if not s or s.id ~= id or not roll or not s.roster[name] or s.results[name] then return end
+    local penalty = PenaltyFor(name)
+    s.results[name] = { roll = roll, penalty = penalty, score = roll - penalty }
+    for n in pairs(s.roster) do
+        if not s.results[n] then return end
+    end
+    self:Finish(id)
 end
 
 -- If every group member is down at least N levels, take N levels off everyone.
@@ -371,9 +406,8 @@ function WR:Normalize(roster)
     return min
 end
 
-local function Downweight(max)
-    local d = DB.base - (max or DB.base)
-    return (d > 0) and ("-" .. d) or nil
+local function PenaltyText(penalty)
+    return (penalty and penalty > 0) and ("-" .. penalty) or nil
 end
 
 function WR:Finish(id)
@@ -383,9 +417,10 @@ function WR:Finish(id)
 
     local list = {}
     for name, r in pairs(s.results) do
-        list[#list + 1] = { name = name, roll = r.roll, min = r.min, max = r.max }
+        list[#list + 1] = { name = name, roll = r.roll, penalty = r.penalty, score = r.score }
     end
     table.sort(list, function(a, b)
+        if a.score ~= b.score then return a.score > b.score end
         if a.roll ~= b.roll then return a.roll > b.roll end
         return a.name < b.name
     end)
@@ -399,12 +434,12 @@ function WR:Finish(id)
     local rounds = s.rounds
     rounds[#rounds + 1] = { list = list, missing = missing }
 
-    -- Tie for the highest roll: automatically re-roll just those players.
+    -- Tie for the highest score: automatically re-roll just those players.
     -- (Ties lower down don't matter.)
-    if list[2] and list[2].roll == list[1].roll then
+    if list[2] and list[2].score == list[1].score then
         local tied, names = {}, {}
         for _, r in ipairs(list) do
-            if r.roll == list[1].roll then
+            if r.score == list[1].score then
                 tied[r.name] = true
                 names[#names + 1] = Short(r.name)
             end
@@ -412,7 +447,7 @@ function WR:Finish(id)
         rounds[#rounds].tied = names
         if #rounds <= MAX_TIEBREAKS then
             self:Say(string.format("[Weighted Roll] %s tied with %d. Re-rolling them...",
-                table.concat(names, " and "), list[1].roll))
+                table.concat(names, " and "), list[1].score))
             if self:StartRound(tied, rounds) then return end
         end
     end
@@ -437,7 +472,7 @@ function WR:ResetWeights(silent)
     wipe(DB.wins)
     if not silent then
         Send("RST")
-        Print("Weights reset. Everyone is back to 1-" .. DB.base .. ".")
+        Print("Weights reset. Nobody has a penalty.")
     end
     self:RefreshResults()
 end
@@ -463,9 +498,10 @@ function WR:SayList(label, items)
     self:Say(line)
 end
 
+-- "Bob 67 (87-20)", or just "Bob 87" with no penalty.
 local function RollText(r)
-    local dw = Downweight(r.max)
-    return Short(r.name) .. " " .. r.roll .. (dw and (" (" .. dw .. ")") or "")
+    local pt = PenaltyText(r.penalty)
+    return Short(r.name) .. " " .. r.score .. (pt and (" (" .. r.roll .. pt .. ")") or "")
 end
 
 function WR:Announce()
@@ -474,9 +510,10 @@ function WR:Announce()
     local rounds, w = last.rounds, last.winner
 
     if w then
-        local dw = Downweight(w.max)
-        self:Say(string.format("[Weighted Roll] %s wins%s with %d (1-%d%s)!", Short(w.name),
-            #rounds > 1 and " the tie-break" or "", w.roll, w.max, dw and (", " .. dw) or ""))
+        local pt = PenaltyText(w.penalty)
+        self:Say(string.format("[Weighted Roll] %s wins%s with %d%s!", Short(w.name),
+            #rounds > 1 and " the tie-break" or "", w.score,
+            pt and string.format(" (rolled %d, %s)", w.roll, pt) or ""))
     elseif #rounds[1].list == 0 then
         self:Say("[Weighted Roll] Nobody rolled.")
         return
@@ -494,7 +531,7 @@ function WR:Announce()
     if #first.missing > 0 then
         local names = {}
         for i, n in ipairs(first.missing) do names[i] = Short(n) end
-        self:SayList("No response:", names)
+        self:SayList("No roll:", names)
     end
 
     if last.leveled > 0 then
@@ -507,15 +544,16 @@ end
 -- Every client: answer requests with a real /roll
 ---------------------------------------------------------------------------
 
-function WR:DoRoll(id, initiator, max)
-    self.pending = { id = id, initiator = initiator, max = max, expires = GetTime() + PENDING_TTL }
-    RandomRoll(1, max)
+function WR:DoRoll(id, initiator)
+    self.pending = { id = id, initiator = initiator, expires = GetTime() + PENDING_TTL }
+    RandomRoll(1, ROLL_MAX)
 end
 
 function WR:OnAddonMessage(prefix, msg, channel, sender)
     if prefix ~= PREFIX or channel ~= "CHANNEL" or IsSecret(msg) or IsSecret(sender) then return end
     sender = FullName(sender)
     if not GetRoster()[sender] then return end -- strangers can join a custom channel; ignore them
+    self.hasAddon[sender] = true
     local cmd, a, b, c, d = strsplit("\t", msg)
 
     if cmd == "PEN" and a then
@@ -524,6 +562,14 @@ function WR:OnAddonMessage(prefix, msg, channel, sender)
         ParseWeights(c, t)
 
     elseif cmd == "REQ" and a then
+        if c ~= PROTO then
+            if not self.protoWarned[sender] then
+                self.protoWarned[sender] = true
+                Print("|cffff8000" .. Short(sender) .. " has a different version of Weighted Roll. "
+                    .. "Rolls they start are ignored; everyone should update.|r")
+            end
+            return
+        end
         local pens = self.incoming[a] or {}
         self.incoming[a] = nil
         if self.answered[a] then return end
@@ -539,8 +585,7 @@ function WR:OnAddonMessage(prefix, msg, channel, sender)
             end
             if not included then return end
         end
-        local mine = pens[Me()]
-        self:DoRoll(a, sender, mine and mine.max or tonumber(b) or 100)
+        self:DoRoll(a, sender)
 
     elseif cmd == "HEY" and a and sender ~= Me() then
         -- Someone just joined. One member answers with the group's weights;
@@ -564,9 +609,8 @@ function WR:OnAddonMessage(prefix, msg, channel, sender)
         end
 
     elseif cmd == "RES" and a then
-        local s = self.session
-        if s and s.roster[sender] then
-            self:RecordResult(a, sender, tonumber(b), tonumber(c), tonumber(d))
+        if tonumber(c) == 1 and tonumber(d) == ROLL_MAX then
+            self:RecordResult(a, sender, tonumber(b))
         end
 
 
@@ -583,16 +627,26 @@ function WR:OnSystemMessage(msg)
     name = FullName(name)
     roll, lo, hi = tonumber(roll), tonumber(lo), tonumber(hi)
 
-    -- Our own roll answering a request: report it to whoever asked.
+    -- We started this roll: count any group member's /roll, addon or not.
+    local s = self.session
+    if s and s.roster[name] and not s.results[name] then
+        if lo == 1 and hi == ROLL_MAX then
+            self:RecordResult(s.id, name, roll)
+        elseif not s.warned[name] then
+            s.warned[name] = true
+            self:Say(string.format("[Weighted Roll] %s, that roll doesn't count. Use a plain /roll (1-%d).",
+                Short(name), ROLL_MAX))
+        end
+    end
+
+    -- Our own roll answering someone else's request: report it to them.
     local p = self.pending
     if p and GetTime() > p.expires then
         self.pending, p = nil, nil
     end
-    if p and name == Me() and lo == 1 and hi == p.max then
+    if p and name == Me() and lo == 1 and hi == ROLL_MAX then
         self.pending = nil
-        if p.initiator == Me() then
-            self:RecordResult(p.id, Me(), roll, lo, hi)
-        else
+        if p.initiator ~= Me() then
             Send("RES\t" .. p.id .. "\t" .. roll .. "\t" .. lo .. "\t" .. hi)
         end
     end
@@ -698,12 +752,12 @@ function WR:RefreshResults()
             if i > 1 then add("|cffffd100Tie-break " .. (i - 1) .. "|r") end
             for rank, r in ipairs(round.list) do
                 local color = (last.winner and i == #rounds and r.name == last.winner.name) and "|cff00ff00" or "|cffffffff"
-                local dw = Downweight(r.max)
-                add(string.format("%d. %s%s|r  %d  |cff888888(1-%d)|r%s", rank, color, Short(r.name), r.roll, r.max,
-                    dw and ("  |cffff6060" .. dw .. "|r") or ""))
+                local pt = PenaltyText(r.penalty)
+                add(string.format("%d. %s%s|r  %d%s", rank, color, Short(r.name), r.score,
+                    pt and string.format("  |cff888888(rolled %d)|r  |cffff6060%s|r", r.roll, pt) or ""))
             end
             for _, name in ipairs(round.missing) do
-                add("|cff888888" .. Short(name) .. "  no response" .. (i == 1 and " (addon missing?)" or "") .. "|r")
+                add("|cff888888" .. Short(name) .. "  no roll|r")
             end
             if round.tied then
                 add("|cffff8000Tie for highest: " .. table.concat(round.tied, ", ") .. "|r")
@@ -719,18 +773,21 @@ function WR:RefreshResults()
     -- Weights for the next roll
     local weighted = {}
     for name, wins in pairs(DB.wins) do
-        if wins > 0 then weighted[#weighted + 1] = { name = name, max = MaxFor(name) } end
+        if wins > 0 then weighted[#weighted + 1] = { name = name, penalty = PenaltyFor(name) } end
     end
-    table.sort(weighted, function(a, b) return a.max < b.max end)
+    table.sort(weighted, function(a, b)
+        if a.penalty ~= b.penalty then return a.penalty > b.penalty end
+        return a.name < b.name
+    end)
     add(" ")
-    add("|cffffd100Next roll|r")
+    add("|cffffd100Penalties for the next roll|r")
     if #weighted == 0 then
-        add("|cff888888Everyone rolls 1-" .. DB.base .. "|r")
+        add("|cff888888None. Everyone's roll counts in full.|r")
     else
         for _, w in ipairs(weighted) do
-            add(string.format("%s  1-%d  |cffff6060%s|r", Short(w.name), w.max, Downweight(w.max)))
+            add(string.format("%s  |cffff6060%s|r", Short(w.name), PenaltyText(w.penalty) or "0"))
         end
-        add("|cff888888Everyone else 1-" .. DB.base .. "|r")
+        add("|cff888888Everyone else: none|r")
     end
 
     f.text:SetText(table.concat(lines, "\n"))
@@ -796,7 +853,7 @@ function WR:CreateMinimapButton()
     b:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_LEFT")
         GameTooltip:AddLine("Weighted Roll")
-        GameTooltip:AddLine("Your range: 1-" .. MaxFor(Me()), 1, 1, 1)
+        GameTooltip:AddLine("Your penalty: " .. (PenaltyText(PenaltyFor(Me())) or "none"), 1, 1, 1)
         GameTooltip:AddLine("|cff00ff00Left-click|r to roll for the group")
         GameTooltip:AddLine("|cff00ff00Right-click|r to show results")
         GameTooltip:AddLine("|cff00ff00Drag|r to move")
@@ -836,12 +893,12 @@ SlashCmdList.WEIGHTEDROLL = function(input)
         WR:ResetWeights()
     elseif cmd == "step" then
         SetNumber("step", arg, 0)
-    elseif cmd == "floor" then
-        SetNumber("floor", arg, 1)
-    elseif cmd == "base" then
-        SetNumber("base", arg, 2)
+    elseif cmd == "cap" then
+        SetNumber("cap", arg, 0)
     elseif cmd == "timeout" then
         SetNumber("timeout", arg, 1)
+    elseif cmd == "wait" then
+        SetNumber("wait", arg, 1)
     elseif cmd == "minimap" then
         DB.hideMinimap = not DB.hideMinimap
         if DB.hideMinimap then WR.minimapButton:Hide() else WR.minimapButton:Show() end
@@ -851,10 +908,10 @@ SlashCmdList.WEIGHTEDROLL = function(input)
         Print("/wr  or  /wr roll - roll for the group")
         Print("/wr show - show the results window")
         Print("/wr reset - reset everyone's weights (synced to the group)")
-        Print("/wr step <n> - range lost per win (now " .. DB.step .. ")")
-        Print("/wr floor <n> - smallest possible range (now " .. DB.floor .. ")")
-        Print("/wr base <n> - normal range (now " .. DB.base .. ")")
-        Print("/wr timeout <sec> - how long to wait for rolls (now " .. DB.timeout .. ")")
+        Print("/wr step <n> - penalty added per win (now " .. DB.step .. ")")
+        Print("/wr cap <n> - largest possible penalty (now " .. DB.cap .. ")")
+        Print("/wr timeout <sec> - wait for rolls when everyone has the addon (now " .. DB.timeout .. ")")
+        Print("/wr wait <sec> - wait for rolls when someone has to /roll by hand (now " .. DB.wait .. ")")
         Print("/wr minimap - show/hide the minimap button")
     end
 end
@@ -881,6 +938,8 @@ WR:SetScript("OnEvent", function(self, event, ...)
             if DB[k] == nil then DB[k] = v end
         end
         DB.wins = DB.wins or {}
+        if DB.floor ~= nil and DB.timeout == 5 then DB.timeout = 10 end -- version 1's default
+        DB.base, DB.floor = nil, nil -- settings from version 1
         RegisterAddonMessagePrefix(PREFIX)
         BuildRollPattern()
         InstallChatFilters()

@@ -1,8 +1,8 @@
 ## Interface: 16001
 ## Title: Weighted Roll
-## Notes: One click makes everyone in your group with the addon /roll, collects the results, and shrinks each winner's range on later rolls.
+## Notes: One click has your whole group /roll (addon or not), collects the results, and subtracts a penalty from each winner's later rolls.
 ## Author: zxurian
-## Version: 1.0.0
+## Version: 2.0.0
 ## SavedVariables: WeightedRollDB
 ## IconTexture: Interface\Buttons\UI-GroupLoot-Dice-Up
 
