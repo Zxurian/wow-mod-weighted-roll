@@ -18,6 +18,8 @@ local PREFIX = "WRoll"          -- addon message prefix (max 16 chars)
 local PROTO = "2"               -- protocol version, bumped on breaking changes
 local ROLL_MAX = 100            -- everyone does a plain /roll (1-100)
 local PENDING_TTL = 30          -- seconds a client waits for its own roll to show in chat
+local EARLY_ROLL_SECONDS = 20   -- a /roll made this long before Roll is clicked still counts
+local ROUND_GUARD = 180         -- stop logging rolls this long after someone's request, unless it ends sooner
 local FADE_TIME = 1.5           -- seconds it takes to fade out
 local MAX_TIEBREAKS = 5         -- give up after this many tied re-rolls in a row
 
@@ -41,6 +43,8 @@ WR.syncAnswered = {}             -- HEY ids someone already answered
 WR.hasAddon = {}                 -- group members we've heard from over the hidden channel
 WR.protoWarned = {}              -- senders already warned about a version mismatch
 WR.lootChoice = {}               -- item link .. name -> { kind, time } from "has selected Need for:" lines
+WR.rollLog = {}                  -- recent plain /rolls outside any round: { name, roll, time }
+WR.roundUntil = 0                -- server time until which someone else's round may still be running
 
 ---------------------------------------------------------------------------
 -- API compatibility (retail + every classic flavor)
@@ -359,11 +363,23 @@ end
 -- earlier rounds so the final results can show all of them.
 function WR:StartRound(roster, rounds)
     local id = string.format("%d%03d", GetServerTime(), math.random(0, 999))
-    self.session = { id = id, roster = roster, results = {}, rounds = rounds, warned = {} }
+    -- Anyone who did a plain /roll in the last few seconds keeps it (first round only).
+    local early = (#rounds == 0) and self:TakeEarlyRolls(roster) or {}
+    wipe(self.rollLog)
+    self.session = { id = id, roster = roster, results = early, rounds = rounds, warned = {} }
+
+    local earlyNames = {}
+    for name in pairs(early) do earlyNames[#earlyNames + 1] = name end
+    table.sort(earlyNames)
+    if #earlyNames > 0 then
+        local items = {}
+        for i, name in ipairs(earlyNames) do items[i] = Short(name) .. " " .. early[name].roll end
+        self:SayList("[Weighted Roll] Already rolled, counting it:", items)
+    end
 
     local manual = {}
     if not IsInGroup() then
-        self:DoRoll(id, Me())
+        if not early[Me()] then self:DoRoll(id, Me()) end
     else
         -- Only tie-breaks name who rolls; an empty list means everyone.
         local only = ""
@@ -377,19 +393,41 @@ function WR:StartRound(roster, rounds)
         -- Always the whole group's weights, even for a tie-break, since every
         -- receiver adopts this list as the group's weights.
         -- Our own copy of REQ comes back to us and makes us roll too.
+        -- The last field names players who already rolled, so their addons
+        -- don't roll again. It's cut short rather than overflow the message;
+        -- anyone left off just rolls again, and that roll is ignored.
+        -- (Older versions ignore the field and roll anyway, which is harmless.)
+        local skip = ""
+        for _, name in ipairs(earlyNames) do
+            local piece = (skip == "" and "" or ",") .. name
+            if #only + #skip + #piece > 200 then break end
+            skip = skip .. piece
+        end
         local sent = SendWeights("PEN", id, (GetRoster()))
-            and Send("REQ\t" .. id .. "\t" .. ROLL_MAX .. "\t" .. PROTO .. "\t" .. only)
+            and Send("REQ\t" .. id .. "\t" .. ROLL_MAX .. "\t" .. PROTO .. "\t" .. only .. "\t" .. skip)
         if sent then
-            manual = self:WithoutAddon(roster)
+            for _, name in ipairs(self:WithoutAddon(roster)) do
+                if not early[name] then manual[#manual + 1] = name end
+            end
         else
             -- Fall back to reading everyone's /roll from chat.
             Print("|cffff8000Couldn't reach the other addons over the hidden channel. Everyone will need to /roll.|r")
             for name in pairs(roster) do
-                if name ~= Me() then manual[#manual + 1] = name end
+                if name ~= Me() and not early[name] then manual[#manual + 1] = name end
             end
             table.sort(manual)
-            if roster[Me()] then self:DoRoll(id, Me()) end
+            if roster[Me()] and not early[Me()] then self:DoRoll(id, Me()) end
         end
+    end
+
+    -- Everyone already rolled: no need to wait.
+    local waiting = false
+    for name in pairs(roster) do
+        if not early[name] then waiting = true end
+    end
+    if not waiting then
+        C_Timer.After(0, function() WR:Finish(id) end)
+        return true
     end
 
     if #manual > 0 then
@@ -401,6 +439,26 @@ function WR:StartRound(roster, rounds)
 
     C_Timer.After(#manual > 0 and DB.wait or DB.timeout, function() WR:Finish(id) end)
     return true
+end
+
+-- Plain /rolls group members made in the last EARLY_ROLL_SECONDS, as round
+-- results. Only a player's first roll in that window counts.
+function WR:TakeEarlyRolls(roster)
+    local early, now = {}, GetServerTime()
+    for _, e in ipairs(self.rollLog) do -- oldest first
+        if roster[e.name] and not early[e.name] and now - e.time <= EARLY_ROLL_SECONDS then
+            local penalty = PenaltyFor(e.name)
+            early[e.name] = { roll = e.roll, penalty = penalty, score = e.roll - penalty }
+        end
+    end
+    return early
+end
+
+-- Remembers a plain /roll made outside any round, dropping ones too old to use.
+function WR:LogRoll(name, roll)
+    local now, log = GetServerTime(), self.rollLog
+    while log[1] and now - log[1].time > EARLY_ROLL_SECONDS do table.remove(log, 1) end
+    log[#log + 1] = { name = name, roll = roll, time = now }
 end
 
 -- Only a player's first roll in a round counts. Ends the round early once
@@ -477,6 +535,10 @@ function WR:Finish(id)
             if self:StartRound(tied, rounds) then return end
         end
     end
+
+    -- The round is over: tell the other addons they can log /rolls again.
+    self.roundUntil = 0
+    if IsInGroup() then Send("END\t" .. id) end
 
     local winner = list[1]
     if rounds[#rounds].tied then winner = nil end -- too many ties in a row, or the re-roll failed to send
@@ -570,6 +632,14 @@ end
 -- Every client: answer requests with a real /roll
 ---------------------------------------------------------------------------
 
+-- Is `name` in a comma-separated list?
+local function ListHas(list, name)
+    for n in list:gmatch("[^,]+") do
+        if n == name then return true end
+    end
+    return false
+end
+
 function WR:DoRoll(id, initiator)
     self.pending = { id = id, initiator = initiator, expires = GetTime() + PENDING_TTL }
     RandomRoll(1, ROLL_MAX)
@@ -598,19 +668,21 @@ function WR:OnAddonMessage(prefix, msg, channel, sender)
         end
         local pens = self.incoming[a] or {}
         self.incoming[a] = nil
+        -- Someone else's round: rolls from now until it ends belong to it, and
+        -- rolls from before it can't be used by a later click.
+        if sender ~= Me() then
+            self.roundUntil = GetServerTime() + ROUND_GUARD
+            wipe(self.rollLog)
+        end
         if self.answered[a] then return end
         self.answered[a] = true
         -- The initiator's list is the group's weights; adopt it so everyone matches.
         if sender ~= Me() then AdoptWeights(pens) end
         -- Tie-break requests list who should roll; everyone else sits it out.
-        local only = select(5, strsplit("\t", msg))
-        if only and only ~= "" then
-            local included = false
-            for name in only:gmatch("[^,]+") do
-                if name == Me() then included = true end
-            end
-            if not included then return end
-        end
+        -- The last field lists players who already rolled just before the click.
+        local only, skip = select(5, strsplit("\t", msg))
+        if only and only ~= "" and not ListHas(only, Me()) then return end
+        if skip and ListHas(skip, Me()) then return end
         self:DoRoll(a, sender)
 
     elseif cmd == "HEY" and a and sender ~= Me() then
@@ -640,6 +712,10 @@ function WR:OnAddonMessage(prefix, msg, channel, sender)
         end
 
 
+    elseif cmd == "END" then
+        -- That round is over; start logging /rolls again.
+        self.roundUntil = 0
+
     elseif cmd == "RST" and sender ~= Me() then
         self:ResetWeights(true)
         Print(Short(sender) .. " reset the weights.")
@@ -663,6 +739,11 @@ function WR:OnSystemMessage(msg)
             self:Say(string.format("[Weighted Roll] %s, that roll doesn't count. Use a plain /roll (1-%d).",
                 Short(name), ROLL_MAX))
         end
+    end
+
+    -- Nobody's round is running: remember it in case Roll is clicked soon.
+    if not s and lo == 1 and hi == ROLL_MAX and GetServerTime() > self.roundUntil then
+        self:LogRoll(name, roll)
     end
 
     -- Our own roll answering someone else's request: report it to them.
