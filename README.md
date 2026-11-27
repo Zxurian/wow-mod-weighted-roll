@@ -14,7 +14,8 @@ A **WoW: Forever** addon (interface 16001) that rolls for the whole group with o
 6. **Weighting:** each win adds a 10-point penalty to the winner's later rolls (`0` → `-10` → `-20` …). The largest penalty is `-90`. Both numbers can be changed in the options.
 7. **Shared level removed:** when everyone in the group is down at least one level, that level comes off everyone.
 8. **Ties:** only a tie for the highest score matters. The tied players automatically re-roll (players without the addon are asked to `/roll` again) until one wins, and the popup and chat show every tie-break round. If it's still tied after 5 re-rolls, there's no winner. Ties lower down are ignored.
-9. **Weights last as long as you're in the group.** Leaving clears your weight, and players who join partway through get the current weights automatically. Anyone with the addon can be the next clicker.
+9. **The game's own loot rolls (Need / Greed) count as wins too.** See [Using it with the game's loot rolls](#using-it-with-the-games-loot-rolls) below.
+10. **Weights last as long as you're in the group.** Leaving clears your weight, and players who join partway through get the current weights automatically. Anyone with the addon can be the next clicker.
 
 ### Example (players A, B, C, D)
 
@@ -28,13 +29,25 @@ A **WoW: Forever** addon (interface 16001) that rolls for the whole group with o
 
 On roll 5 everyone reached at least -10, so -10 was removed from everyone.
 
+## Using it with the game's loot rolls
+
+When the game's loot window pops up (Need / Greed / Pass), the addon leaves it alone. The server still makes those rolls and gives the item to the highest one, and no addon can change that. What the addon does is **notice who won and count it as a win**, so the item still costs a penalty on the next weighted roll.
+
+- When loot chat says `Bob won: [Shiny Sword]`, Bob gets the same 10-point penalty as for winning a weighted roll, and the shared level is removed if everyone is now down at least one level.
+- **Need wins count. Greed wins don't**, unless you turn on "Greed wins add a penalty" in the options (or `/wr greed`). That keeps a Greed win on vendor trash from costing anyone. Disenchant and Transmog wins never count. If the chat line doesn't say which button the winner pressed, the addon uses the earlier "has selected Need for:" line, and if it missed that too, it treats the win as Need.
+- You'll see a line in your chat window (`Bob won [Shiny Sword] (Need roll). Penalty for the next roll: -10.`) and the results popup shows the last loot win it counted. Nothing is posted to party/raid chat.
+- Only wins by people in your group count. Personal loot, master loot and trading don't count.
+- Every player's addon counts loot wins on its own, using its own settings. If someone's addon missed a win (for example, they were too far away to see the loot message) or has different settings, it gets corrected on the next weighted roll, since everyone takes the weights from the player who clicks Roll.
+- **Use one or the other for each item.** If your group rolls Need/Greed on an item and then also does a weighted roll for it, the winner is counted twice.
+- Untested: inside restricted instances the game may hide loot chat from addons, and then loot wins there won't be counted.
+
 ## Install
 
 Copy the `WeightedRoll` folder into `World of Warcraft/_forever_/Interface/AddOns/`, then restart the game (`/reload` may not pick up a new addon).
 
 ## Options
 
-Open the options panel from **Esc > Options > AddOns > Weighted Roll**, by shift-clicking the minimap button, or with `/wr options`. It has a slider and number box for each setting below, a checkbox for the minimap button, and buttons to reset everyone's weights, show the results, and restore the default settings. Changes take effect right away and are saved per character. Each roll uses the settings of the player who clicks Roll.
+Open the options panel from **Esc > Options > AddOns > Weighted Roll**, by shift-clicking the minimap button, or with `/wr options`. It has a slider and number box for each setting below, checkboxes for counting Need and Greed loot wins and for the minimap button, and buttons to reset everyone's weights, show the results, and restore the default settings. Changes take effect right away and are saved per character. Each roll uses the settings of the player who clicks Roll.
 
 ## Controls
 
@@ -53,6 +66,8 @@ Open the options panel from **Esc > Options > AddOns > Weighted Roll**, by shift
 | `/wr timeout <sec>` | Seconds to wait when everyone has the addon (default 10) |
 | `/wr wait <sec>` | Seconds to wait when someone has to type `/roll` (default 20) |
 | `/wr fade <sec>` | Seconds the results popup stays up before fading, `0` = until closed (default 10) |
+| `/wr need` | Turn on/off counting Need loot wins as wins (default on) |
+| `/wr greed` | Turn on/off counting Greed loot wins as wins (default off) |
 | `/wr minimap` | Show/hide the minimap button |
 | Drag results popup | Move it (also movable in Edit Mode, where it shows highlighted) |
 

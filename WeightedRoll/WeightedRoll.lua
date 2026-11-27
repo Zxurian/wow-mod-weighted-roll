@@ -8,6 +8,9 @@
 -- member is down at least one level, that shared level is removed from
 -- everyone. A player keeps their weight for as long as they stay in the group;
 -- leaving the group clears it.
+-- The game's own Need/Greed loot rolls are left alone (the server picks that
+-- winner), but winning one counts as a win here too, so the penalties carry
+-- over to the next weighted roll.
 
 local ADDON_NAME = ...
 
@@ -24,6 +27,8 @@ local DEFAULTS = {
     timeout = 10,     -- seconds the initiator waits when everyone has the addon
     wait = 20,        -- seconds it waits when someone has to type /roll themselves
     fade = 10,        -- seconds the results popup stays up before fading (0 = never)
+    lootNeed = true,  -- winning a Need loot roll counts as a win
+    lootGreed = false, -- winning a Greed loot roll counts as a win
     minimapAngle = 225,
     hideMinimap = false,
 }
@@ -35,6 +40,7 @@ WR.incoming = {}                 -- message id -> { [name] = { wins, max } } fro
 WR.syncAnswered = {}             -- HEY ids someone already answered
 WR.hasAddon = {}                 -- group members we've heard from over the hidden channel
 WR.protoWarned = {}              -- senders already warned about a version mismatch
+WR.lootChoice = {}               -- item link .. name -> { kind, time } from "has selected Need for:" lines
 
 ---------------------------------------------------------------------------
 -- API compatibility (retail + every classic flavor)
@@ -269,6 +275,8 @@ end
 function WR:UpdateMembership()
     if not IsInGroup() then
         if next(DB.wins) then wipe(DB.wins) end
+        wipe(self.lootChoice)
+        self.lastLoot = nil
         self.inGroup = false
         self:RefreshResults()
         return
@@ -298,14 +306,23 @@ function WR:RequestSync(tries)
     end
 end
 
--- Builds a Lua pattern from the localized "%s rolls %d (%d-%d)" string.
-local ROLL_PATTERN
-local function BuildRollPattern()
-    local p = RANDOM_ROLL_RESULT or "%s rolls %d (%d-%d)"
-    p = p:gsub("%%%d*%$?s", "\001"):gsub("%%%d*%$?d", "\002")
+-- Turns a localized format string like "%s rolls %d (%d-%d)" into a Lua
+-- pattern. Also returns the kind of each capture ("s" or "d") in the order
+-- they appear, since positional strings ("%2$s") can reorder them.
+local function BuildPattern(fmt)
+    local kinds = {}
+    local p = fmt:gsub("%%%d*%$?([sd])", function(kind)
+        kinds[#kinds + 1] = kind
+        return kind == "s" and "\001" or "\002"
+    end)
     p = p:gsub("[%(%)%.%-%+%[%]%^%$%*%?%%]", "%%%0")
     p = p:gsub("\001", "(.+)"):gsub("\002", "(%%d+)")
-    ROLL_PATTERN = "^" .. p .. "$"
+    return "^" .. p .. "$", kinds
+end
+
+local ROLL_PATTERN
+local function BuildRollPattern()
+    ROLL_PATTERN = BuildPattern(RANDOM_ROLL_RESULT or "%s rolls %d (%d-%d)")
 end
 
 ---------------------------------------------------------------------------
@@ -662,6 +679,146 @@ function WR:OnSystemMessage(msg)
 end
 
 ---------------------------------------------------------------------------
+-- The game's own Need / Greed loot rolls
+-- The server rolls and picks the winner; an addon can't change that. Every
+-- client with the addon reads the "won" line from loot chat and gives the
+-- winner a win, the same as winning a weighted roll. Nothing is sent over the
+-- channel: each client counts on its own, and the weights the clicker sends
+-- with the next weighted roll bring anyone who missed one back in line.
+---------------------------------------------------------------------------
+
+local LOOT_CHOICE_TTL = 600 -- seconds a "has selected Need for:" line is remembered
+
+local LOOT_KIND_LABEL = { need = "Need", greed = "Greed", disenchant = "Disenchant", transmog = "Transmog" }
+
+-- { global string name, roll kind, is it about you, fallback text }.
+-- "You" lines come first, and the typed lines before the plain ones, since
+-- the plain patterns would match those lines too.
+local LOOT_WON_STRINGS = {
+    { "LOOT_ROLL_YOU_WON_NO_SPAM_NEED", "need", true },
+    { "LOOT_ROLL_YOU_WON_NO_SPAM_GREED", "greed", true },
+    { "LOOT_ROLL_YOU_WON_NO_SPAM_DE", "disenchant", true },
+    { "LOOT_ROLL_YOU_WON_NO_SPAM_TRANSMOG", "transmog", true },
+    { "LOOT_ROLL_YOU_WON", nil, true, "You won: %s" },
+    { "LOOT_ROLL_WON_NO_SPAM_NEED", "need" },
+    { "LOOT_ROLL_WON_NO_SPAM_GREED", "greed" },
+    { "LOOT_ROLL_WON_NO_SPAM_DE", "disenchant" },
+    { "LOOT_ROLL_WON_NO_SPAM_TRANSMOG", "transmog" },
+    { "LOOT_ROLL_WON", nil, false, "%s won: %s" },
+}
+
+-- The plain "won" line doesn't say which button the winner pressed, so the
+-- earlier "has selected Need for:" line is remembered to find out.
+local LOOT_CHOICE_STRINGS = {
+    { "LOOT_ROLL_NEED_SELF", "need", true, "You have selected Need for: %s" },
+    { "LOOT_ROLL_GREED_SELF", "greed", true, "You have selected Greed for: %s" },
+    { "LOOT_ROLL_DISENCHANT_SELF", "disenchant", true },
+    { "LOOT_ROLL_TRANSMOG_SELF", "transmog", true },
+    { "LOOT_ROLL_NEED", "need", false, "%s has selected Need for: %s" },
+    { "LOOT_ROLL_GREED", "greed", false, "%s has selected Greed for: %s" },
+    { "LOOT_ROLL_DISENCHANT", "disenchant", false },
+    { "LOOT_ROLL_TRANSMOG", "transmog", false },
+}
+
+local function CompileLootStrings(list)
+    local out = {}
+    for _, e in ipairs(list) do
+        local fmt = _G[e[1]]
+        if type(fmt) ~= "string" or fmt == "" then fmt = e[4] end
+        if fmt then
+            local pattern, kinds = BuildPattern(fmt)
+            out[#out + 1] = { pattern = pattern, kinds = kinds, kind = e[2], self = e[3] }
+        end
+    end
+    return out
+end
+
+local LOOT_WON, LOOT_CHOICE
+local function BuildLootPatterns()
+    LOOT_WON = CompileLootStrings(LOOT_WON_STRINGS)
+    LOOT_CHOICE = CompileLootStrings(LOOT_CHOICE_STRINGS)
+end
+
+-- A player name as loot chat writes it, minus any color or player link.
+local function CleanName(s)
+    s = s:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+    s = s:gsub("|H.-|h(.-)|h", "%1")
+    s = s:match("^%[(.*)%]$") or s
+    return FullName(s)
+end
+
+-- Returns name, item link and the entry's roll kind for the first matching
+-- line in `list`, or nil.
+local function MatchLoot(list, msg)
+    for _, e in ipairs(list) do
+        local caps = { msg:match(e.pattern) }
+        if caps[1] then
+            local strings = {}
+            for i, kind in ipairs(e.kinds) do
+                if kind == "s" then strings[#strings + 1] = caps[i] end
+            end
+            -- The item is the string that's an item link; the other is the player.
+            local name, item
+            for _, v in ipairs(strings) do
+                if not item and v:find("|H", 1, true) and not v:find("|Hplayer:", 1, true) then
+                    item = v
+                elseif not name then
+                    name = v
+                end
+            end
+            if e.self then
+                item = item or name
+                name = Me()
+            else
+                name = name and CleanName(name)
+            end
+            if name and item then return name, item, e.kind end
+        end
+    end
+end
+
+function WR:OnLootMessage(msg)
+    if IsSecret(msg) or not LOOT_WON or not IsInGroup() then return end
+
+    local name, item, kind = MatchLoot(LOOT_CHOICE, msg)
+    if name then
+        local now = GetTime()
+        for key, c in pairs(self.lootChoice) do
+            if now - c.time > LOOT_CHOICE_TTL then self.lootChoice[key] = nil end
+        end
+        self.lootChoice[item .. "\031" .. name] = { kind = kind, time = now }
+        return
+    end
+
+    name, item, kind = MatchLoot(LOOT_WON, msg)
+    if not name then return end
+    local key = item .. "\031" .. name
+    if not kind and self.lootChoice[key] then kind = self.lootChoice[key].kind end
+    self.lootChoice[key] = nil
+
+    -- A win we couldn't tell the type of is counted as Need.
+    local counts
+    if kind == "greed" then
+        counts = DB.lootGreed
+    elseif kind == nil or kind == "need" then
+        counts = DB.lootNeed
+    end
+    local roster = GetRoster()
+    if not counts or not roster[name] then return end
+
+    DB.wins[name] = (DB.wins[name] or 0) + 1
+    local leveled = self:Normalize(roster)
+    self.lastLoot = { name = name, item = item, kind = kind }
+
+    Print(string.format("%s won %s (%s roll). Penalty for the next roll: %s.", Short(name), item,
+        LOOT_KIND_LABEL[kind] or "loot", PenaltyText(PenaltyFor(name)) or "none"))
+    if leveled > 0 then
+        Print(string.format("Everyone was down at least -%d, so it was removed from everyone.", leveled * DB.step))
+    end
+    self:RefreshResults()
+end
+
+---------------------------------------------------------------------------
 -- Results window
 ---------------------------------------------------------------------------
 
@@ -853,6 +1010,14 @@ function WR:RefreshResults()
         end
     end
 
+    local loot = self.lastLoot
+    if loot then
+        add(" ")
+        add("|cffffd100Last loot roll counted|r")
+        add(string.format("%s won %s |cff888888(%s)|r", Short(loot.name), loot.item,
+            LOOT_KIND_LABEL[loot.kind] or "loot roll"))
+    end
+
     -- Weights for the next roll
     local weighted = {}
     for name, wins in pairs(DB.wins) do
@@ -998,8 +1163,14 @@ function WR:SetOption(key, value)
     return true
 end
 
+function WR:SetLootOption(key, on)
+    DB[key] = on and true or false
+    self:RefreshOptions()
+end
+
 function WR:RestoreDefaultOptions()
     for key in pairs(OPTION_BY_KEY) do DB[key] = DEFAULTS[key] end
+    DB.lootNeed, DB.lootGreed = DEFAULTS.lootNeed, DEFAULTS.lootGreed
     self:SetMinimapShown(true)
     self:RefreshResults()
     self:RefreshOptions()
@@ -1101,6 +1272,16 @@ local function CreateNumberRow(parent, opt)
     return row
 end
 
+local function CreateCheck(parent, text, onClick)
+    local check = CreateFrame("CheckButton", nil, parent, "UICheckButtonTemplate")
+    check:SetSize(26, 26)
+    local label = check:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+    label:SetPoint("LEFT", check, "RIGHT", 2, 0)
+    label:SetText(text)
+    check:SetScript("OnClick", function(self) onClick(self:GetChecked() and true or false) end)
+    return check
+end
+
 local function CreateButton(parent, text, width, onClick)
     local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
     b:SetSize(width, 22)
@@ -1145,17 +1326,32 @@ function WR:CreateOptionsPanel()
         end
     end
 
-    local minimap = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
-    minimap:SetSize(26, 26)
+    local minimap = CreateCheck(panel, "Show minimap button", function(checked) WR:SetMinimapShown(checked) end)
     minimap:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", -4, -6)
-    local minimapLabel = minimap:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
-    minimapLabel:SetPoint("LEFT", minimap, "RIGHT", 2, 0)
-    minimapLabel:SetText("Show minimap button")
-    minimap:SetScript("OnClick", function(self) WR:SetMinimapShown(self:GetChecked() and true or false) end)
     self.minimapCheck = minimap
 
+    local loot = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    loot:SetPoint("TOPLEFT", minimap, "BOTTOMLEFT", 0, -18)
+    loot:SetText("Game loot rolls (Need / Greed)")
+
+    local lootIntro = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    lootIntro:SetPoint("TOPLEFT", loot, "BOTTOMLEFT", 0, -6)
+    lootIntro:SetWidth(580)
+    lootIntro:SetJustifyH("LEFT")
+    lootIntro:SetTextColor(0.7, 0.7, 0.7)
+    lootIntro:SetText("The game still decides who gets the item. Winning it just adds a penalty, "
+        .. "the same as winning a weighted roll. Disenchant and Transmog wins never count.")
+
+    local need = CreateCheck(panel, "Need wins add a penalty", function(checked) WR:SetLootOption("lootNeed", checked) end)
+    need:SetPoint("TOPLEFT", lootIntro, "BOTTOMLEFT", 0, -4)
+    self.lootNeedCheck = need
+
+    local greed = CreateCheck(panel, "Greed wins add a penalty", function(checked) WR:SetLootOption("lootGreed", checked) end)
+    greed:SetPoint("LEFT", need, "RIGHT", 220, 0)
+    self.lootGreedCheck = greed
+
     local actions = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    actions:SetPoint("TOPLEFT", minimap, "BOTTOMLEFT", 0, -18)
+    actions:SetPoint("TOPLEFT", need, "BOTTOMLEFT", 0, -18)
     actions:SetText("Actions")
 
     local reset = CreateButton(panel, "Reset everyone's weights", 190, function()
@@ -1192,6 +1388,8 @@ function WR:RefreshOptions()
     if not self.optionsPanel or not self.optionsPanel:IsVisible() then return end
     for _, row in ipairs(self.optionRows) do row:Refresh() end
     self.minimapCheck:SetChecked(not DB.hideMinimap)
+    self.lootNeedCheck:SetChecked(DB.lootNeed)
+    self.lootGreedCheck:SetChecked(DB.lootGreed)
 end
 
 function WR:OpenOptions()
@@ -1236,6 +1434,11 @@ SlashCmdList.WEIGHTEDROLL = function(input)
     elseif cmd == "minimap" then
         WR:SetMinimapShown(DB.hideMinimap)
         Print("Minimap button " .. (DB.hideMinimap and "hidden" or "shown") .. ".")
+    elseif cmd == "need" or cmd == "greed" then
+        local key = (cmd == "need") and "lootNeed" or "lootGreed"
+        WR:SetLootOption(key, not DB[key])
+        Print(string.format("Winning a %s loot roll %s.", LOOT_KIND_LABEL[cmd],
+            DB[key] and "now adds a penalty" or "no longer adds a penalty"))
     else
         Print("Commands:")
         Print("/wr  or  /wr roll - roll for the group")
@@ -1247,6 +1450,10 @@ SlashCmdList.WEIGHTEDROLL = function(input)
         Print("/wr timeout <sec> - wait for rolls when everyone has the addon (now " .. DB.timeout .. ")")
         Print("/wr wait <sec> - wait for rolls when someone has to /roll by hand (now " .. DB.wait .. ")")
         Print("/wr fade <sec> - seconds the results popup stays up, 0 = until closed (now " .. DB.fade .. ")")
+        Print("/wr need - toggle whether winning a Need loot roll adds a penalty (now "
+            .. (DB.lootNeed and "on" or "off") .. ")")
+        Print("/wr greed - toggle whether winning a Greed loot roll adds a penalty (now "
+            .. (DB.lootGreed and "on" or "off") .. ")")
         Print("/wr minimap - show/hide the minimap button")
         Print("Move the results popup by dragging it, or in Edit Mode.")
     end
@@ -1260,6 +1467,7 @@ WR:RegisterEvent("ADDON_LOADED")
 WR:RegisterEvent("PLAYER_LOGIN")
 WR:RegisterEvent("CHAT_MSG_ADDON")
 WR:RegisterEvent("CHAT_MSG_SYSTEM")
+WR:RegisterEvent("CHAT_MSG_LOOT")
 WR:RegisterEvent("PLAYER_ENTERING_WORLD")
 WR:RegisterEvent("GROUP_ROSTER_UPDATE")
 WR:RegisterEvent("PARTY_LEADER_CHANGED")
@@ -1279,6 +1487,7 @@ WR:SetScript("OnEvent", function(self, event, ...)
         DB.debug, DB.debugLog = nil, nil -- debug log from version 2.1.0
         RegisterAddonMessagePrefix(PREFIX)
         BuildRollPattern()
+        BuildLootPatterns()
         InstallChatFilters()
         self:UnregisterEvent("ADDON_LOADED")
     elseif event == "PLAYER_LOGIN" then
@@ -1306,5 +1515,7 @@ WR:SetScript("OnEvent", function(self, event, ...)
         if DB then self:OnAddonMessage(...) end
     elseif event == "CHAT_MSG_SYSTEM" then
         if DB then self:OnSystemMessage(...) end
+    elseif event == "CHAT_MSG_LOOT" then
+        if DB then self:OnLootMessage(...) end
     end
 end)
