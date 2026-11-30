@@ -1,8 +1,8 @@
 ## Interface: 16001
 ## Title: Weighted Roll
-## Notes: One click has your whole group /roll (addon or not; a /roll from the last 20 seconds counts), collects the results, and subtracts a penalty from each winner's later rolls. Winning a Need loot roll counts as a win too.
+## Notes: One click has your whole group /roll (addon or not; a /roll from the last 20 seconds counts), collects the results, and subtracts a penalty from each winner's later rolls. Winning a Need/Greed loot roll counts as a win too.
 ## Author: zxurian
-## Version: 2.5.0
+## Version: 2.6.0
 ## SavedVariables: WeightedRollDB
 ## IconTexture: Interface\Buttons\UI-GroupLoot-Dice-Up
 
