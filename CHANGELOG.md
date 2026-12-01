@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.6.2
+
+- The minimap button's tooltip shows the addon version.
+
 ## 2.6.1
 
 - Packaged for CurseForge: the addon now sits at the repository root, and the version comes from the release tag.

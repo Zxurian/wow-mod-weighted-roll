@@ -14,6 +14,16 @@
 
 local ADDON_NAME = ...
 
+-- "Weighted Roll  v2.6.1" with the version in grey. Packaged builds get the tag
+-- name (e.g. "v2.6.1") in the TOC; a git checkout keeps the raw keyword, shown as "dev".
+local function TitleWithVersion()
+    local getMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
+    local version = getMeta and getMeta(ADDON_NAME, "Version")
+    if not version then return "Weighted Roll" end
+    version = version:find("^@") and "dev" or version:gsub("^v", "")
+    return "Weighted Roll  |cff888888v" .. version .. "|r"
+end
+
 local PREFIX = "WRoll"          -- addon message prefix (max 16 chars)
 local PROTO = "2"               -- protocol version, bumped on breaking changes
 local ROLL_MAX = 100            -- everyone does a plain /roll (1-100)
@@ -1150,7 +1160,7 @@ function WR:CreateMinimapButton()
 
     b:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-        GameTooltip:AddLine("Weighted Roll")
+        GameTooltip:AddLine(TitleWithVersion())
         GameTooltip:AddLine("Your penalty: " .. (PenaltyText(PenaltyFor(Me())) or "none"), 1, 1, 1)
         GameTooltip:AddLine("|cff00ff00Left-click|r to roll for the group")
         GameTooltip:AddLine("|cff00ff00Right-click|r to show results")
@@ -1341,13 +1351,7 @@ function WR:CreateOptionsPanel()
 
     local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", 16, -16)
-    local getMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
-    local version = getMeta and getMeta(ADDON_NAME, "Version")
-    if version then
-        -- Packaged builds get the tag name (e.g. "v2.6.1"); a git checkout keeps the raw keyword.
-        version = version:find("^@") and "dev" or version:gsub("^v", "")
-    end
-    title:SetText("Weighted Roll" .. (version and ("  |cff888888v" .. version .. "|r") or ""))
+    title:SetText(TitleWithVersion())
 
     local intro = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     intro:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
