@@ -1343,6 +1343,10 @@ function WR:CreateOptionsPanel()
     title:SetPoint("TOPLEFT", 16, -16)
     local getMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
     local version = getMeta and getMeta(ADDON_NAME, "Version")
+    if version then
+        -- Packaged builds get the tag name (e.g. "v2.6.1"); a git checkout keeps the raw keyword.
+        version = version:find("^@") and "dev" or version:gsub("^v", "")
+    end
     title:SetText("Weighted Roll" .. (version and ("  |cff888888v" .. version .. "|r") or ""))
 
     local intro = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")

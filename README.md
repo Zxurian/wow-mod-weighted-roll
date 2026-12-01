@@ -44,7 +44,7 @@ When the game's loot window pops up (Need / Greed / Pass), the addon leaves it a
 
 ## Install
 
-Copy the `WeightedRoll` folder into `World of Warcraft/_forever_/Interface/AddOns/`, then restart the game (`/reload` may not pick up a new addon).
+Unzip a release (from GitHub Releases or CurseForge) into `World of Warcraft/_forever_/Interface/AddOns/` so you end up with an `AddOns/WeightedRoll` folder, then restart the game (`/reload` may not pick up a new addon).
 
 ## Options
 
