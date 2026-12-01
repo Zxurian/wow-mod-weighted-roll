@@ -199,12 +199,32 @@ local function ChannelFilter(_, _, ...)
     if IsOurChannelName(channelBase) or IsOurChannelName(channelString) then return true end
 end
 
+-- The winner line goes out as "{rt1} [Weighted Roll] Bob wins with 67! {rt1}", so
+-- everyone sees star icons around it. Chat can't carry colors, so addon users
+-- recolor it locally.
+local WIN_ICON = "{rt1}"
+local WIN_PATTERN = "^{rt1} %[Weighted Roll%] (.+) {rt1}$"
+local WIN_TAG = "|cff33ff99[Weighted Roll]|r"
+local WIN_COLOR = "|cffffd100"
+
+local function WinnerFilter(_, _, msg, ...)
+    if type(msg) ~= "string" or IsSecret(msg) then return end
+    local text = msg:match(WIN_PATTERN)
+    if text then
+        return false, WIN_ICON .. " " .. WIN_TAG .. " " .. WIN_COLOR .. text .. "|r " .. WIN_ICON, ...
+    end
+end
+
 local function InstallChatFilters()
     local add = ChatFrame_AddMessageEventFilter or (ChatFrameUtil and ChatFrameUtil.AddMessageEventFilter)
     if not add then return end
     for _, event in ipairs({ "CHAT_MSG_CHANNEL", "CHAT_MSG_CHANNEL_NOTICE", "CHAT_MSG_CHANNEL_NOTICE_USER",
                              "CHAT_MSG_CHANNEL_JOIN", "CHAT_MSG_CHANNEL_LEAVE" }) do
         add(event, ChannelFilter)
+    end
+    for _, event in ipairs({ "CHAT_MSG_PARTY", "CHAT_MSG_PARTY_LEADER", "CHAT_MSG_RAID", "CHAT_MSG_RAID_LEADER",
+                             "CHAT_MSG_INSTANCE_CHAT", "CHAT_MSG_INSTANCE_CHAT_LEADER" }) do
+        add(event, WinnerFilter)
     end
 end
 
@@ -577,6 +597,15 @@ function WR:Say(msg)
     if channel then SendChatMessage(msg, channel) else Print(msg) end
 end
 
+-- Posts the winner line wrapped in star icons (recolored for addon users).
+function WR:SayWinner(text)
+    if GroupChannel() then
+        self:Say(WIN_ICON .. " [Weighted Roll] " .. text .. " " .. WIN_ICON)
+    else
+        DEFAULT_CHAT_FRAME:AddMessage(WIN_TAG .. " " .. WIN_COLOR .. text .. "|r")
+    end
+end
+
 -- Says "label a, b, c", split over several lines so none passes the chat limit.
 function WR:SayList(label, items)
     local line = label
@@ -598,6 +627,12 @@ local function RollText(r)
     return Short(r.name) .. " " .. r.score .. (pt and (" (" .. r.roll .. pt .. ")") or "")
 end
 
+-- "Bob [67 (87-20)]", or just "Bob [87]" with no penalty; for group chat.
+local function ChatRollText(r)
+    local pt = PenaltyText(r.penalty)
+    return Short(r.name) .. " [" .. r.score .. (pt and (" (" .. r.roll .. pt .. ")") or "") .. "]"
+end
+
 function WR:Announce()
     local last = self.last
     if not last then return end
@@ -605,7 +640,7 @@ function WR:Announce()
 
     if w then
         local pt = PenaltyText(w.penalty)
-        self:Say(string.format("[Weighted Roll] %s wins%s with %d%s!", Short(w.name),
+        self:SayWinner(string.format("%s wins%s with %d%s!", Short(w.name),
             #rounds > 1 and " the tie-break" or "", w.score,
             pt and string.format(" (rolled %d, %s)", w.roll, pt) or ""))
     elseif #rounds[1].list == 0 then
@@ -617,7 +652,7 @@ function WR:Announce()
 
     for i, round in ipairs(rounds) do
         local items = {}
-        for _, r in ipairs(round.list) do items[#items + 1] = RollText(r) end
+        for _, r in ipairs(round.list) do items[#items + 1] = ChatRollText(r) end
         self:SayList(i == 1 and "Rolls:" or ("Tie-break " .. (i - 1) .. ":"), items)
     end
 
@@ -626,11 +661,6 @@ function WR:Announce()
         local names = {}
         for i, n in ipairs(first.missing) do names[i] = Short(n) end
         self:SayList("No roll:", names)
-    end
-
-    if last.leveled > 0 then
-        self:Say(string.format("Everyone was down at least -%d, so -%d was removed from everyone.",
-            last.leveled * DB.step, last.leveled * DB.step))
     end
 end
 

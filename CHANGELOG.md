@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.6.3
+
+- The winner line in party/raid chat is wrapped in star icons so it stands out, and addon users see it in color. (It was meant to stand out before, but went out as plain text.)
+- Each roll on the "Rolls:" and "Tie-break" lines has its score in square brackets, e.g. `Rolls: Bob [67 (87-20)], Alice [50]`.
+- Chat no longer says "Everyone was down at least -10, so -10 was removed from everyone." The penalties are still lowered the same way.
+
 ## 2.6.2
 
 - The minimap button's tooltip shows the addon version.
