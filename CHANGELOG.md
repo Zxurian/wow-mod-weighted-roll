@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.8.0
+
+- Added an in-game changelog. Open it with the **ChangeLog** button in the options panel, or `/wr changelog`.
+- After an update, the changelog opens by itself the first time you log in.
+
 ## 2.7.0
 
 - Players with the addon no longer roll automatically. A Greed / Pass window pops up instead (like the game's loot roll): Greed rolls, Pass sits it out. Not answering before the bar runs out counts as a pass. Good for chests and anything else not everyone wants.

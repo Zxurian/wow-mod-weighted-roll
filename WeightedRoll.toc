@@ -6,4 +6,5 @@
 ## SavedVariables: WeightedRollDB
 ## IconTexture: Interface\Buttons\UI-GroupLoot-Dice-Up
 
+Changelog.lua
 WeightedRoll.lua

@@ -9,3 +9,4 @@ ignore:
   - CHANGELOG.md
   - docs
   - dist
+  - tools

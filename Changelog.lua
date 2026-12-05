@@ -1,0 +1,70 @@
+-- Generated from CHANGELOG.md by tools/embed-changelog.sh. Do not edit by hand.
+local _, ns = ...
+ns.changelog = [==[
+# Changelog
+
+## 2.8.0
+
+- Added an in-game changelog. Open it with the **ChangeLog** button in the options panel, or `/wr changelog`.
+- After an update, the changelog opens by itself the first time you log in.
+
+## 2.7.0
+
+- Players with the addon no longer roll automatically. A Greed / Pass window pops up instead (like the game's loot roll): Greed rolls, Pass sits it out. Not answering before the bar runs out counts as a pass. Good for chests and anything else not everyone wants.
+- Results in chat and the results popup list who passed. If everyone passes, chat says "Everyone passed."
+- Tie-break re-rolls still roll automatically, with no window.
+- The wait now defaults to 30 seconds (the option is now "Time to choose Greed or Pass"). If yours was still the old default of 10, it's moved to 30.
+- Everyone should update to 2.7.0. Rolls started by older versions are ignored (you're told to /roll yourself if you want in), and players still on an older version are asked in chat to /roll by hand.
+
+## 2.6.3
+
+- The winner line in party/raid chat is wrapped in star icons so it stands out, and addon users see it in color. (It was meant to stand out before, but went out as plain text.)
+- Each roll on the "Rolls:" and "Tie-break" lines has its score in square brackets, e.g. `Rolls: Bob [67 (87-20)], Alice [50]`.
+- Chat no longer says "Everyone was down at least -10, so -10 was removed from everyone." The penalties are still lowered the same way.
+
+## 2.6.2
+
+- The minimap button's tooltip shows the addon version.
+
+## 2.6.1
+
+- Packaged for CurseForge: the addon now sits at the repository root, and the version comes from the release tag.
+
+## 2.6.0
+
+- Every won Need/Greed loot roll (Need, Greed, Disenchant, Transmog) by a group member now counts as a win. Before, only Need wins counted by default, and a Greed win was skipped without any message.
+- Removed the Need/Greed checkboxes and `/wr need` / `/wr greed`.
+
+## 2.5.0
+
+- A plain `/roll` made in the 20 seconds before Roll is clicked now counts, and that player isn't asked to roll again.
+
+## 2.4.0
+
+- Winning a Need/Greed loot roll counts as a win, the same as winning a weighted roll.
+
+## 2.3.0
+
+- Added an options panel under **Esc > Options > AddOns > Weighted Roll** (also shift-click the minimap button, or `/wr options`).
+
+## 2.2.0
+
+- The results popup can be moved in Edit Mode, and its fade time is configurable.
+
+## 2.1.1
+
+- Removed the debug commands (`/wr debug`, `/wr log`, `/wr clearlog`).
+
+## 2.1.0
+
+- Fixed name matching for WoW: Forever's "First Last" character names, which caused every roll to be dropped.
+
+## 2.0.0
+
+- Everyone does a standard 1-100 `/roll`, and each player's win penalty is subtracted from the result.
+- Players without the addon can take part: they're asked to `/roll` in group chat.
+
+## 1.0.0
+
+- First release: one click makes every group member with the addon roll, and each win lowers the winner's later rolls.
+]==]

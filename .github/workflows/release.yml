@@ -15,6 +15,9 @@ jobs:
         with:
           fetch-depth: 0  # packager needs tags/history for @project-version@ and changelog
 
+      - name: Embed CHANGELOG.md in the addon
+        run: sh tools/embed-changelog.sh
+
       - uses: BigWigsMods/packager@v2
         env:
           GITHUB_OAUTH: ${{ secrets.GITHUB_TOKEN }}

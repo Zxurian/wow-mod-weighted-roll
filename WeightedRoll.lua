@@ -12,15 +12,22 @@
 -- winner), but winning one counts as a win here too, so the penalties carry
 -- over to the next weighted roll.
 
-local ADDON_NAME = ...
+local ADDON_NAME, ns = ...
 
--- "Weighted Roll  v2.6.1" with the version in grey. Packaged builds get the tag
--- name (e.g. "v2.6.1") in the TOC; a git checkout keeps the raw keyword, shown as "dev".
-local function TitleWithVersion()
+-- The installed version, e.g. "2.6.1". Packaged builds get the tag name
+-- (e.g. "v2.6.1") in the TOC; a git checkout keeps the raw keyword, shown as "dev".
+local function AddonVersion()
     local getMeta = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
     local version = getMeta and getMeta(ADDON_NAME, "Version")
+    if not version then return nil end
+    if version:find("^@") then return "dev" end
+    return (version:gsub("^v", ""))
+end
+
+-- "Weighted Roll  v2.6.1" with the version in grey.
+local function TitleWithVersion()
+    local version = AddonVersion()
     if not version then return "Weighted Roll" end
-    version = version:find("^@") and "dev" or version:gsub("^v", "")
     return "Weighted Roll  |cff888888v" .. version .. "|r"
 end
 
@@ -1592,6 +1599,9 @@ function WR:CreateOptionsPanel()
     title:SetPoint("TOPLEFT", 16, -16)
     title:SetText(TitleWithVersion())
 
+    local changelog = CreateButton(panel, "ChangeLog", 100, function() WR:ShowChangelog() end)
+    changelog:SetPoint("TOPRIGHT", -16, -14)
+
     local intro = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     intro:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
     intro:SetWidth(580)
@@ -1685,6 +1695,114 @@ function WR:OpenOptions()
 end
 
 ---------------------------------------------------------------------------
+-- Changelog window (CHANGELOG.md, embedded by tools/embed-changelog.sh)
+---------------------------------------------------------------------------
+
+-- The newest "## x.y.z" heading in the embedded changelog.
+local function ChangelogVersion()
+    return ns.changelog and ns.changelog:match("\n## ([^\n]-)%s*\n")
+end
+
+-- The version used to decide whether the changelog should open on login.
+-- A git checkout has no real version in the TOC, so it uses the newest changelog entry.
+local function SeenVersionKey()
+    local version = AddonVersion()
+    if not version or version == "dev" then version = ChangelogVersion() end
+    return version
+end
+
+-- Turns the changelog's Markdown into chat-style colored text.
+local function FormatChangelog(markdown)
+    local lines = {}
+    for line in (markdown .. "\n"):gmatch("(.-)\r?\n") do
+        line = line:gsub("|", "||")                                -- a lone | is an escape code in WoW
+        line = line:gsub("%*%*(.-)%*%*", "|cffffffff%1|r")         -- **bold**
+        line = line:gsub("`(.-)`", "|cff66ccff%1|r")               -- `code`
+        if line:find("^# ") then
+            -- The document title; the window has its own.
+        elseif line:find("^## ") then
+            if #lines > 0 then lines[#lines + 1] = "" end
+            lines[#lines + 1] = "|cffffd100Version " .. line:sub(4) .. "|r"
+        elseif line:find("^%s*[-*] ") then
+            lines[#lines + 1] = line:gsub("^%s*[-*] ", "|cffffd100•|r ")
+        elseif line:find("%S") then
+            lines[#lines + 1] = line
+        end
+    end
+    return table.concat(lines, "\n")
+end
+
+function WR:CreateChangelogFrame()
+    local f = CreateFrame("Frame", "WeightedRollChangelog", UIParent, BACKDROP_TEMPLATE)
+    f:SetSize(520, 440)
+    f:SetPoint("CENTER")
+    f:SetFrameStrata("FULLSCREEN_DIALOG") -- above the Settings window it's opened from
+    f:SetToplevel(true)
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    f:SetClampedToScreen(true)
+    if f.SetBackdrop then
+        f:SetBackdrop({
+            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+            edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+            tile = true, tileSize = 32, edgeSize = 32,
+            insets = { left = 11, right = 12, top = 12, bottom = 11 },
+        })
+    end
+    tinsert(UISpecialFrames, "WeightedRollChangelog") -- Escape closes it
+
+    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    title:SetPoint("TOP", 0, -18)
+    title:SetText("Weighted Roll ChangeLog")
+
+    local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT", -6, -6)
+
+    local scroll = CreateFrame("ScrollFrame", "WeightedRollChangelogScroll", f, "UIPanelScrollFrameTemplate")
+    scroll:SetPoint("TOPLEFT", 22, -46)
+    scroll:SetPoint("BOTTOMRIGHT", -40, 20)
+
+    local child = CreateFrame("Frame", nil, scroll)
+    child:SetSize(450, 10)
+    scroll:SetScrollChild(child)
+
+    local text = child:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    text:SetPoint("TOPLEFT")
+    text:SetWidth(450)
+    text:SetJustifyH("LEFT")
+    text:SetJustifyV("TOP")
+    text:SetSpacing(3)
+    text:SetText(ns.changelog and FormatChangelog(ns.changelog)
+        or "The changelog didn't load.\n\nMake sure Changelog.lua is in the Interface\\AddOns\\WeightedRoll "
+        .. "folder, then /reload.")
+    child:SetHeight(text:GetStringHeight() + 4)
+
+    f.scroll = scroll
+    self.changelogFrame = f
+end
+
+function WR:ShowChangelog()
+    if not self.changelogFrame then self:CreateChangelogFrame() end
+    self.changelogFrame.scroll:SetVerticalScroll(0) -- newest entry first
+    self.changelogFrame:Show()
+    self.changelogFrame:Raise()
+end
+
+-- Opens the changelog once after the addon is updated. A new install just
+-- remembers the version, so the first thing a new user sees isn't a changelog.
+function WR:CheckChangelog(freshInstall)
+    local version = SeenVersionKey()
+    if not version or DB.seenVersion == version then return end
+    DB.seenVersion = version
+    if not freshInstall then
+        C_Timer.After(3, function() WR:ShowChangelog() end)
+    end
+end
+
+---------------------------------------------------------------------------
 -- Slash commands
 ---------------------------------------------------------------------------
 
@@ -1708,6 +1826,8 @@ SlashCmdList.WEIGHTEDROLL = function(input)
         WR:ResetWeights()
     elseif cmd == "options" or cmd == "config" then
         WR:OpenOptions()
+    elseif cmd == "changelog" then
+        WR:ShowChangelog()
     elseif OPTION_BY_KEY[cmd] then
         SetNumber(cmd, arg)
     elseif cmd == "minimap" then
@@ -1718,6 +1838,7 @@ SlashCmdList.WEIGHTEDROLL = function(input)
         Print("/wr  or  /wr roll - roll for the group")
         Print("/wr show - show the results window")
         Print("/wr options - open the options panel (also in Esc > Options > AddOns)")
+        Print("/wr changelog - show what's new in each version")
         Print("/wr reset - reset everyone's weights (synced to the group)")
         Print("/wr step <n> - penalty added per win (now " .. DB.step .. ")")
         Print("/wr cap <n> - largest possible penalty (now " .. DB.cap .. ")")
@@ -1746,6 +1867,7 @@ WR:RegisterEvent("CHAT_MSG_CHANNEL_NOTICE")
 WR:SetScript("OnEvent", function(self, event, ...)
     if event == "ADDON_LOADED" then
         if ... ~= ADDON_NAME then return end
+        self.freshInstall = WeightedRollDB == nil
         WeightedRollDB = WeightedRollDB or {}
         DB = WeightedRollDB
         for k, v in pairs(DEFAULTS) do
@@ -1770,6 +1892,7 @@ WR:SetScript("OnEvent", function(self, event, ...)
         self:CreateMinimapButton()
         self:CreateOptionsPanel()
         self:HookEditMode()
+        self:CheckChangelog(self.freshInstall)
     elseif event == "PLAYER_ENTERING_WORLD" then
         -- Give the default channels a moment to join first.
         C_Timer.After(5, function()
