@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.9.1
+
+- New look for the results popup, the changelog and the simulator: a dark panel with a gold edge, and a title bar with the dice icon.
+- The Greed / Pass popup now looks like the game's own loot roll window, with the Greed button and a Pass (X) button to its right.
+
 ## 2.9.0
 
 - Added a simulator. Click **Simulate** in the options panel (or type `/wr sim`) to try a roll with four made-up players. Click Roll and answer your own Greed / Pass popup, then have each made-up player click Greed, click Pass, type `/roll`, or do nothing. Tick a player's **Addon** box to have them act as if they have the addon: they get the Greed / Pass popup, a popup they don't answer counts as a pass, and they re-roll by themselves in a tie-break. Unticked, they're asked to `/roll` like someone without the addon. You see what chat would say and what the results popup would show, ties and tie-breaks included.

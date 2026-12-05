@@ -747,20 +747,67 @@ function WR:DoRoll(id, initiator)
 end
 
 ---------------------------------------------------------------------------
+-- Window styling: a dark panel with a gold edge and a title bar (dice icon,
+-- title, close button, gold rule underneath). The Greed / Pass popup copies
+-- the game's loot roll frame instead.
+---------------------------------------------------------------------------
+
+local WHITE = "Interface\\Buttons\\WHITE8X8"
+local GOLD = { 1, 0.82, 0 }
+local HEADER_HEIGHT = 26
+
+local function SkinWindow(f, titleText, titleFont)
+    if f.SetBackdrop then
+        f:SetBackdrop({
+            bgFile = WHITE,
+            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            tile = false, edgeSize = 14,
+            insets = { left = 3, right = 3, top = 3, bottom = 3 },
+        })
+        f:SetBackdropColor(0.04, 0.04, 0.06, 0.94)
+        f:SetBackdropBorderColor(0.75, 0.62, 0.28, 1)
+    end
+
+    local header = f:CreateTexture(nil, "BACKGROUND", nil, 1)
+    header:SetTexture(WHITE)
+    header:SetVertexColor(0.16, 0.13, 0.06, 0.9)
+    header:SetPoint("TOPLEFT", 4, -4)
+    header:SetPoint("TOPRIGHT", -4, -4)
+    header:SetHeight(HEADER_HEIGHT)
+
+    local rule = f:CreateTexture(nil, "BORDER")
+    rule:SetTexture(WHITE)
+    rule:SetVertexColor(GOLD[1], GOLD[2], GOLD[3], 0.55)
+    rule:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, 0)
+    rule:SetPoint("TOPRIGHT", header, "BOTTOMRIGHT", 0, 0)
+    rule:SetHeight(1)
+
+    local icon = f:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(18, 18)
+    icon:SetPoint("LEFT", header, "LEFT", 6, 0)
+    icon:SetTexture("Interface\\Buttons\\UI-GroupLoot-Dice-Up")
+
+    local title = f:CreateFontString(nil, "OVERLAY", titleFont or "GameFontNormal")
+    title:SetPoint("LEFT", icon, "RIGHT", 6, 0)
+    title:SetText(titleText)
+
+    local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+    close:SetSize(26, 26)
+    close:SetPoint("RIGHT", header, "RIGHT", 2, 0)
+    return title, close
+end
+
+---------------------------------------------------------------------------
 -- Greed / Pass popup: a roll request asks before rolling. Greed does the
 -- /roll; Pass, or letting the timer run out, tells the clicker we sit it out.
 -- Tie-breaks skip it, since the tied players already chose Greed.
 ---------------------------------------------------------------------------
 
-local function PopupButton(parent, label, texture, tip)
-    local b = CreateFrame("Button", nil, parent)
-    b:SetSize(32, 32)
-    b:SetNormalTexture(texture .. "-Up")
-    b:SetPushedTexture(texture .. "-Down")
-    b:SetHighlightTexture(texture .. "-Highlight", "ADD")
-    local text = b:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    text:SetPoint("TOP", b, "BOTTOM", 0, 0)
-    text:SetText(label)
+-- Copies the game's own loot roll frame (WoW Forever's MKBGroupLootFrameTemplate):
+-- loot toast background and border, the item icon with its border, the name,
+-- the timer bar along the bottom, and the buttons where the game puts them.
+-- Need isn't shown; Greed sits under its spot and Pass to the right of Greed.
+local function AddTooltip(b, label, tip)
     b:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         GameTooltip:SetText(label)
@@ -768,13 +815,35 @@ local function PopupButton(parent, label, texture, tip)
         GameTooltip:Show()
     end)
     b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+end
+
+local function HasAtlas(atlas)
+    return C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo(atlas) ~= nil
+end
+
+-- A loot roll button with the game's lootroll-toast-icon-<kind> art, or the
+-- older UI-GroupLoot-<file> textures on clients that don't have the atlas.
+local function LootRollButton(parent, kind, file)
+    local b = CreateFrame("Button", nil, parent)
+    b:SetSize(32, 32)
+    local atlas = "lootroll-toast-icon-" .. kind
+    if b.SetNormalAtlas and HasAtlas(atlas .. "-up") then
+        b:SetNormalAtlas(atlas .. "-up")
+        b:SetPushedAtlas(atlas .. "-down")
+        b:SetHighlightAtlas(atlas .. "-highlight", "ADD")
+    else
+        b:SetNormalTexture("Interface\\Buttons\\UI-GroupLoot-" .. file .. "-Up")
+        b:SetPushedTexture("Interface\\Buttons\\UI-GroupLoot-" .. file .. "-Down")
+        b:SetHighlightTexture("Interface\\Buttons\\UI-GroupLoot-" .. file .. "-Highlight", "ADD")
+    end
     return b
 end
 
 function WR:CreateGreedPopup()
-    local f = CreateFrame("Frame", "WeightedRollGreedFrame", UIParent, BACKDROP_TEMPLATE)
-    f:SetSize(290, 84)
+    local f = CreateFrame("Frame", "WeightedRollGreedFrame", UIParent)
+    f:SetSize(277, 67)
     f:SetFrameStrata("DIALOG")
+    f:SetToplevel(true)
     f:SetMovable(true)
     f:EnableMouse(true)
     f:RegisterForDrag("LeftButton")
@@ -793,45 +862,69 @@ function WR:CreateGreedPopup()
     else
         f:SetPoint("BOTTOM", UIParent, "BOTTOM", 0, 300)
     end
-    if f.SetBackdrop then
-        f:SetBackdrop({
-            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-            edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-            tile = true, tileSize = 32, edgeSize = 32,
-            insets = { left = 11, right = 12, top = 12, bottom = 11 },
-        })
-    end
 
-    local icon = f:CreateTexture(nil, "ARTWORK")
-    icon:SetSize(36, 36)
-    icon:SetPoint("TOPLEFT", 16, -16)
-    icon:SetTexture("Interface\\Buttons\\UI-GroupLoot-Dice-Up")
+    local bg = f:CreateTexture(nil, "BACKGROUND")
+    bg:SetTexture("Interface\\LootFrame\\LootToast")
+    bg:SetTexCoord(0.28222656, 0.55273438, 0.30859375, 0.57031250)
+    bg:SetAllPoints()
 
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-    title:SetPoint("TOPLEFT", icon, "TOPRIGHT", 8, -2)
-    title:SetWidth(136)
+    local border = f:CreateTexture(nil, "BORDER")
+    border:SetTexture("Interface\\LootFrame\\LootToast")
+    border:SetTexCoord(0.00097656, 0.28027344, 0.43750000, 0.73437500)
+    border:SetSize(286, 76)
+    border:SetPoint("CENTER")
+
+    local title = f:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    title:SetSize(125, 30)
+    title:SetPoint("TOPLEFT", bg, "TOPLEFT", 60, -15)
     title:SetJustifyH("LEFT")
-    title:SetWordWrap(false)
+    title:SetJustifyV("MIDDLE")
     f.title = title
 
+    local iconFrame = CreateFrame("Button", nil, f)
+    iconFrame:SetSize(34, 34)
+    iconFrame:SetPoint("TOPLEFT", bg, "TOPLEFT", 10, -11)
+    local icon = iconFrame:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(34, 34)
+    icon:SetPoint("TOPLEFT")
+    icon:SetTexture("Interface\\Icons\\INV_Misc_Dice_01")
+    if HasAtlas("loottoast-itemborder-green") then
+        local iconBorder = iconFrame:CreateTexture(nil, "OVERLAY")
+        iconBorder:SetAtlas("loottoast-itemborder-green")
+        iconBorder:SetSize(42, 42)
+        iconBorder:SetPoint("CENTER", 0, -2)
+    end
+    AddTooltip(iconFrame, "Weighted Roll", "Greed rolls 1-" .. ROLL_MAX
+        .. "; past wins lower your score. Pass sits it out.")
+
     local bar = CreateFrame("StatusBar", nil, f)
-    bar:SetSize(136, 10)
-    bar:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
-    bar:SetStatusBarTexture("Interface\\TargetingFrame\\UI-StatusBar")
-    bar:SetStatusBarColor(1, 0.82, 0)
+    bar:SetSize(190, 8)
+    bar:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 3, 2)
+    bar:SetStatusBarTexture("Interface\\PaperDollInfoFrame\\UI-Character-Skills-Bar")
+    bar:SetStatusBarColor(1, 1, 0)
     local barBg = bar:CreateTexture(nil, "BACKGROUND")
     barBg:SetAllPoints()
-    barBg:SetColorTexture(0, 0, 0, 0.5)
+    barBg:SetColorTexture(0, 0, 0)
     f.bar = bar
 
-    local pass = PopupButton(f, "Pass", "Interface\\Buttons\\UI-GroupLoot-Pass",
-        "Sit this roll out. Not answering in time counts as passing too.")
-    pass:SetPoint("TOPRIGHT", -14, -14)
-    pass:SetScript("OnClick", function() WR:AnswerPopup(false) end)
-    local greed = PopupButton(f, "Greed", "Interface\\Buttons\\UI-GroupLoot-Coin",
-        "Roll for it (/roll 1-" .. ROLL_MAX .. ").")
-    greed:SetPoint("RIGHT", pass, "LEFT", -8, 0)
+    local buttons = CreateFrame("Frame", nil, f)
+    buttons:SetPoint("LEFT", title, "RIGHT", 3, 0)
+    buttons:SetPoint("TOP", f, "TOP")
+    buttons:SetPoint("BOTTOMRIGHT", bg, "BOTTOMRIGHT")
+    -- Need's spot stays empty.
+    local need = CreateFrame("Frame", nil, buttons)
+    need:SetSize(32, 32)
+    need:SetPoint("TOPLEFT", buttons, "TOPLEFT", 14, -7)
+
+    local greed = LootRollButton(buttons, "greed", "Coin")
+    greed:SetPoint("TOP", need, "BOTTOM", 0, 5)
+    AddTooltip(greed, "Greed", "Roll for it (/roll 1-" .. ROLL_MAX .. ").")
     greed:SetScript("OnClick", function() WR:AnswerPopup(true) end)
+
+    local pass = LootRollButton(buttons, "pass", "Pass")
+    pass:SetPoint("LEFT", greed, "RIGHT", 6, 2)
+    AddTooltip(pass, "Pass", "Sit this roll out. Not answering in time counts as passing too.")
+    pass:SetScript("OnClick", function() WR:AnswerPopup(false) end)
 
     f:SetScript("OnUpdate", function(self)
         local left = self.expires - GetTime()
@@ -860,6 +953,7 @@ function WR:ShowGreedPopup(id, initiator, seconds, sim)
     f:SetFrameStrata(sim and "FULLSCREEN_DIALOG" or "DIALOG")
     f:Show()
     f:Raise()
+    f.bar:SetFrameLevel(math.max(f:GetFrameLevel() - 1, 0)) -- under the border, as in the game's frame
 end
 
 -- Greed rolls; Pass tells the clicker (or records it, if we're the clicker).
@@ -1151,26 +1245,12 @@ function WR:CreateResultsFrame()
     if f.SetDontSavePosition then f:SetDontSavePosition(true) end
     self.frame = f
     self:ApplyResultsPosition()
-    if f.SetBackdrop then
-        f:SetBackdrop({
-            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-            edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-            tile = true, tileSize = 32, edgeSize = 32,
-            insets = { left = 11, right = 12, top = 12, bottom = 11 },
-        })
-    end
+    SkinWindow(f, "Weighted Roll")
     tinsert(UISpecialFrames, "WeightedRollFrame") -- Escape closes it
 
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOP", 0, -18)
-    title:SetText("Weighted Roll")
-
-    local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
-    close:SetPoint("TOPRIGHT", -6, -6)
-
     local scroll = CreateFrame("ScrollFrame", "WeightedRollScroll", f, "UIPanelScrollFrameTemplate")
-    scroll:SetPoint("TOPLEFT", 20, -44)
-    scroll:SetPoint("BOTTOMRIGHT", -38, 18)
+    scroll:SetPoint("TOPLEFT", 14, -40)
+    scroll:SetPoint("BOTTOMRIGHT", -32, 12)
 
     local child = CreateFrame("Frame", nil, scroll)
     child:SetSize(240, 10)
@@ -1193,8 +1273,8 @@ function WR:CreateResultsFrame()
     edit:SetScript("OnDragStart", function() f:StartMoving() end)
     edit:SetScript("OnDragStop", function() WR:SaveResultsPosition() end)
     local tint = edit:CreateTexture(nil, "BACKGROUND")
-    tint:SetPoint("TOPLEFT", 6, -6)
-    tint:SetPoint("BOTTOMRIGHT", -6, 6)
+    tint:SetPoint("TOPLEFT", 3, -3)
+    tint:SetPoint("BOTTOMRIGHT", -3, 3)
     tint:SetColorTexture(0.25, 0.6, 1, 0.3)
     edit.tint = tint
     local label = edit:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
@@ -2089,22 +2169,8 @@ function WR:CreateSimFrame()
     f:SetScript("OnDragStart", f.StartMoving)
     f:SetScript("OnDragStop", f.StopMovingOrSizing)
     f:SetClampedToScreen(true)
-    if f.SetBackdrop then
-        f:SetBackdrop({
-            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-            edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-            tile = true, tileSize = 32, edgeSize = 32,
-            insets = { left = 11, right = 12, top = 12, bottom = 11 },
-        })
-    end
+    SkinWindow(f, "Weighted Roll Simulator")
     tinsert(UISpecialFrames, "WeightedRollSimulator") -- Escape closes it
-
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOP", 0, -18)
-    title:SetText("Weighted Roll Simulator")
-
-    local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
-    close:SetPoint("TOPRIGHT", -6, -6)
 
     local start = CreateButton(f, "Click Roll", 100, function() WR:SimStart() end)
     start:SetPoint("TOPLEFT", 22, -48)
@@ -2348,26 +2414,12 @@ function WR:CreateChangelogFrame()
     f:SetScript("OnDragStart", f.StartMoving)
     f:SetScript("OnDragStop", f.StopMovingOrSizing)
     f:SetClampedToScreen(true)
-    if f.SetBackdrop then
-        f:SetBackdrop({
-            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
-            edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
-            tile = true, tileSize = 32, edgeSize = 32,
-            insets = { left = 11, right = 12, top = 12, bottom = 11 },
-        })
-    end
+    SkinWindow(f, "Weighted Roll ChangeLog")
     tinsert(UISpecialFrames, "WeightedRollChangelog") -- Escape closes it
 
-    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
-    title:SetPoint("TOP", 0, -18)
-    title:SetText("Weighted Roll ChangeLog")
-
-    local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
-    close:SetPoint("TOPRIGHT", -6, -6)
-
     local scroll = CreateFrame("ScrollFrame", "WeightedRollChangelogScroll", f, "UIPanelScrollFrameTemplate")
-    scroll:SetPoint("TOPLEFT", 22, -46)
-    scroll:SetPoint("BOTTOMRIGHT", -40, 20)
+    scroll:SetPoint("TOPLEFT", 16, -42)
+    scroll:SetPoint("BOTTOMRIGHT", -34, 14)
 
     local child = CreateFrame("Frame", nil, scroll)
     child:SetSize(450, 10)
