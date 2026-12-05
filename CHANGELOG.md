@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.7.0
+
+- Players with the addon no longer roll automatically. A Greed / Pass window pops up instead (like the game's loot roll): Greed rolls, Pass sits it out. Not answering before the bar runs out counts as a pass. Good for chests and anything else not everyone wants.
+- Results in chat and the results popup list who passed. If everyone passes, chat says "Everyone passed."
+- Tie-break re-rolls still roll automatically, with no window.
+- The wait now defaults to 30 seconds (the option is now "Time to choose Greed or Pass"). If yours was still the old default of 10, it's moved to 30.
+- Everyone should update to 2.7.0. Rolls started by older versions are ignored (you're told to /roll yourself if you want in), and players still on an older version are asked in chat to /roll by hand.
+
 ## 2.6.3
 
 - The winner line in party/raid chat is wrapped in star icons so it stands out, and addon users see it in color. (It was meant to stand out before, but went out as plain text.)

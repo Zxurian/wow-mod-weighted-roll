@@ -5,12 +5,14 @@ A **WoW: Forever** addon (interface 16001) that rolls for the whole group with o
 ## How it works
 
 1. **Everyone does a plain `/roll` (1-100).** Weighting is a penalty that's subtracted from the roll afterwards, so nobody needs a special range.
-2. **The addon is optional.** Players with it join a hidden chat channel shared by the group (named from the group leader's name, never shown in any chat window) and roll automatically. Players without it just type `/roll`, and the clicker's addon reads their roll from chat.
+2. **The addon is optional.** Players with it join a hidden chat channel shared by the group (named from the group leader's name, never shown in any chat window) and get a **Greed / Pass** window (see the next step). Players without it just type `/roll`, and the clicker's addon reads their roll from chat.
 3. **Whoever clicks Roll is in charge of that roll.** They left-click the minimap dice (or type `/wr`), and the request goes out over the hidden channel. If anyone in the group doesn't have the addon, the clicker's addon posts in party/raid chat who needs to type `/roll`.
-4. **Rolled a moment too early? It still counts.** Anyone in the group who did a plain `/roll` in the 20 seconds before Roll was clicked keeps that roll and isn't asked again. The addon says so in party/raid chat (`Already rolled, counting it: Bob 87`). If they rolled more than once in those 20 seconds, only the first one counts. If everyone already rolled, the results come out right away. Rolls made during an earlier weighted roll are never reused.
+   - **Greed or Pass:** everyone with the addon, the clicker included, gets a small window like the game's loot roll: "Weighted Roll from Alice", a countdown bar, and **Greed** and **Pass** buttons. Greed does your `/roll`. Pass sits this roll out, and so does not answering before the bar runs out (30 seconds by default). Handy for chests and anything else not everyone wants. You can drag the window wherever you like.
+   - Tie-break re-rolls don't ask again: the tied players already chose Greed, so they roll automatically.
+4. **Rolled a moment too early? It still counts.** Anyone in the group who did a plain `/roll` in the 20 seconds before Roll was clicked keeps that roll and isn't asked again (no Greed / Pass window). The addon says so in party/raid chat (`Already rolled, counting it: Bob 87`). If they rolled more than once in those 20 seconds, only the first one counts. If everyone already rolled, the results come out right away. Rolls made during an earlier weighted roll are never reused.
 5. **Only a player's first `/roll` counts.** A roll with a different range (like `/roll 50`) is ignored, and the addon asks that player to use a plain `/roll`. Rolls older than 20 seconds and rolls by players who aren't in the round are ignored.
-6. The clicker's addon waits 10 seconds when everyone has the addon, or 20 seconds when someone has to type `/roll` (it finishes early once everyone has rolled). Then it:
-   - **Posts the results to party/raid chat:** the winner, every score with the roll and penalty behind it (e.g. `Bob 67 (87-20)`), and anyone who didn't roll.
+6. The clicker's addon waits 30 seconds, or longer if the `/roll` wait (20 seconds) is set higher and someone has to type `/roll` (it finishes early once everyone has rolled or passed). Then it:
+   - **Posts the results to party/raid chat:** the winner, every score with the roll and penalty behind it (e.g. `Bob 67 (87-20)`), who passed (`Passed: Bob`), and anyone without the addon who didn't roll. If everyone passes, it just says `Everyone passed.`
    - **Shows a popup** with the same details plus everyone's penalty for the next roll. It stays up for 10 seconds, then fades out (change this in the options). Hovering over it keeps it open.
 7. **Weighting:** each win adds a 10-point penalty to the winner's later rolls (`0` → `-10` → `-20` …). The largest penalty is `-90`. Both numbers can be changed in the options.
 8. **Shared level removed:** when everyone in the group is down at least one level, that level comes off everyone.
@@ -64,8 +66,8 @@ Open the options panel from **Esc > Options > AddOns > Weighted Roll**, by shift
 | `/wr reset` | Reset all weights for the whole group |
 | `/wr step <n>` | Penalty added per win (default 10) |
 | `/wr cap <n>` | Largest possible penalty (default 90) |
-| `/wr timeout <sec>` | Seconds to wait when everyone has the addon (default 10) |
-| `/wr wait <sec>` | Seconds to wait when someone has to type `/roll` (default 20) |
+| `/wr timeout <sec>` | Seconds players get to click Greed or Pass (default 30) |
+| `/wr wait <sec>` | Seconds to wait when someone has to type `/roll`, if longer than the above (default 20) |
 | `/wr fade <sec>` | Seconds the results popup stays up before fading, `0` = until closed (default 10) |
 | `/wr minimap` | Show/hide the minimap button |
 | Drag results popup | Move it (also movable in Edit Mode, where it shows highlighted) |
@@ -75,6 +77,6 @@ Open the options panel from **Esc > Options > AddOns > Weighted Roll**, by shift
 - Built for WoW: Forever, which uses the modern (Mainline) addon API. When Forever patches, update `## Interface:` in the TOC, or enable "Load out of date AddOns".
 - The hidden channel uses one of your custom channel slots (the client allows 10). The addon joins it about 5 seconds after login, and switches channels when the group or leader changes.
 - The 20-second window is measured from when each `/roll` showed up in the clicker's chat, using the server clock. The clicker can only reuse rolls they saw, so someone who rolled out of range of the clicker has to roll again.
-- The addon knows a player has it once it has heard from their addon over the hidden channel (players with it announce themselves when they join the group). Anyone it hasn't heard from is asked to `/roll` by hand. If someone with the addon is asked too, they still roll automatically.
+- The addon knows a player has it once their addon has said, over the hidden channel, that it's on the same version (players with it announce themselves when they join the group, and everyone answers). Anyone it hasn't heard that from, including players on an older version, is asked to `/roll` by hand. If someone with the addon is asked too, they still get the Greed / Pass window.
 - If the hidden channel can't be reached (for example, if Forever's instance restrictions block addon messages sent over a custom channel), the clicker's addon falls back to asking everyone to `/roll` and reads every roll from chat. Untested: whether roll messages are readable by addons inside restricted instances.
-- Everyone with the addon should be on the same version. A clicker on an older version is ignored, and you'll see a warning.
+- Everyone with the addon should be on the same version (2.7.0 or later for the Greed / Pass window). A clicker on an older version is ignored, and you'll see a warning.

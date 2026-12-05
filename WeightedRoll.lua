@@ -25,7 +25,7 @@ local function TitleWithVersion()
 end
 
 local PREFIX = "WRoll"          -- addon message prefix (max 16 chars)
-local PROTO = "2"               -- protocol version, bumped on breaking changes
+local PROTO = "3"               -- protocol version, bumped on breaking changes
 local ROLL_MAX = 100            -- everyone does a plain /roll (1-100)
 local PENDING_TTL = 30          -- seconds a client waits for its own roll to show in chat
 local EARLY_ROLL_SECONDS = 20   -- a /roll made this long before Roll is clicked still counts
@@ -36,8 +36,8 @@ local MAX_TIEBREAKS = 5         -- give up after this many tied re-rolls in a ro
 local DEFAULTS = {
     step = 10,        -- penalty added per win
     cap = 90,         -- largest penalty a player can have
-    timeout = 10,     -- seconds the initiator waits when everyone has the addon
-    wait = 20,        -- seconds it waits when someone has to type /roll themselves
+    timeout = 30,     -- seconds players get to click Greed or Pass
+    wait = 20,        -- seconds it waits when someone has to type /roll (the longer of the two is used)
     fade = 10,        -- seconds the results popup stays up before fading (0 = never)
     minimapAngle = 225,
     hideMinimap = false,
@@ -48,7 +48,7 @@ local WR = CreateFrame("Frame")  -- event frame + namespace
 WR.answered = {}                 -- request ids this client has already rolled for
 WR.incoming = {}                 -- message id -> { [name] = { wins, max } } from PEN/STA
 WR.syncAnswered = {}             -- HEY ids someone already answered
-WR.hasAddon = {}                 -- group members we've heard from over the hidden channel
+WR.hasAddon = {}                 -- group members whose addon told us it speaks our PROTO
 WR.protoWarned = {}              -- senders already warned about a version mismatch
 WR.rollLog = {}                  -- recent plain /rolls outside any round: { name, roll, time }
 WR.roundUntil = 0                -- server time until which someone else's round may still be running
@@ -330,7 +330,7 @@ end
 function WR:RequestSync(tries)
     if not IsInGroup() then return end
     if self:ChannelID() then
-        Send("HEY\t" .. string.format("%d%03d", GetServerTime(), math.random(0, 999)))
+        Send("HEY\t" .. string.format("%d%03d", GetServerTime(), math.random(0, 999)) .. "\t" .. PROTO)
     elseif tries > 0 then
         C_Timer.After(1, function() WR:RequestSync(tries - 1) end)
     end
@@ -392,7 +392,7 @@ function WR:StartRound(roster, rounds)
     -- Anyone who did a plain /roll in the last few seconds keeps it (first round only).
     local early = (#rounds == 0) and self:TakeEarlyRolls(roster) or {}
     wipe(self.rollLog)
-    self.session = { id = id, roster = roster, results = early, rounds = rounds, warned = {} }
+    self.session = { id = id, roster = roster, results = early, passed = {}, rounds = rounds, warned = {} }
 
     local earlyNames = {}
     for name in pairs(early) do earlyNames[#earlyNames + 1] = name end
@@ -421,16 +421,19 @@ function WR:StartRound(roster, rounds)
         -- Our own copy of REQ comes back to us and makes us roll too.
         -- The last field names players who already rolled, so their addons
         -- don't roll again. It's cut short rather than overflow the message;
-        -- anyone left off just rolls again, and that roll is ignored.
+        -- anyone left off just gets the popup, and their answer is ignored.
         -- (Older versions ignore the field and roll anyway, which is harmless.)
+        -- The field after it is how long the Greed / Pass popup stays up; a bit
+        -- shorter than the round, so a late click still reaches us in time.
         local skip = ""
         for _, name in ipairs(earlyNames) do
             local piece = (skip == "" and "" or ",") .. name
-            if #only + #skip + #piece > 200 then break end
+            if #only + #skip + #piece > 196 then break end
             skip = skip .. piece
         end
         local sent = SendWeights("PEN", id, (GetRoster()))
-            and Send("REQ\t" .. id .. "\t" .. ROLL_MAX .. "\t" .. PROTO .. "\t" .. only .. "\t" .. skip)
+            and Send("REQ\t" .. id .. "\t" .. ROLL_MAX .. "\t" .. PROTO .. "\t" .. only .. "\t" .. skip
+                .. "\t" .. self:PopupSeconds())
         if sent then
             for _, name in ipairs(self:WithoutAddon(roster)) do
                 if not early[name] then manual[#manual + 1] = name end
@@ -442,7 +445,13 @@ function WR:StartRound(roster, rounds)
                 if name ~= Me() and not early[name] then manual[#manual + 1] = name end
             end
             table.sort(manual)
-            if roster[Me()] and not early[Me()] then self:DoRoll(id, Me()) end
+            if roster[Me()] and not early[Me()] then
+                if #rounds == 0 then
+                    self:ShowGreedPopup(id, Me(), self:PopupSeconds())
+                else
+                    self:DoRoll(id, Me())
+                end
+            end
         end
     end
 
@@ -456,14 +465,15 @@ function WR:StartRound(roster, rounds)
         return true
     end
 
+    local seconds = (#manual > 0) and math.max(DB.timeout, DB.wait) or DB.timeout
     if #manual > 0 then
         local names = {}
         for i, name in ipairs(manual) do names[i] = Short(name) end
         self:SayList(string.format("[Weighted Roll] %s! Type /roll now (%ds):",
-            #rounds > 0 and "Tie-break" or "Rolling", DB.wait), names)
+            #rounds > 0 and "Tie-break" or "Rolling", seconds), names)
     end
 
-    C_Timer.After(#manual > 0 and DB.wait or DB.timeout, function() WR:Finish(id) end)
+    C_Timer.After(seconds, function() WR:Finish(id) end)
     return true
 end
 
@@ -487,15 +497,35 @@ function WR:LogRoll(name, roll)
     log[#log + 1] = { name = name, roll = roll, time = now }
 end
 
--- Only a player's first roll in a round counts. Ends the round early once
--- everyone has rolled.
+-- Seconds the Greed / Pass popup stays up: a little under the round, so a
+-- click right at the end still reaches the clicker in time.
+function WR:PopupSeconds()
+    return math.max(DB.timeout - 2, 3)
+end
+
+-- Only a player's first roll in a round counts, and none after they passed.
+-- Ends the round early once everyone has rolled or passed.
 function WR:RecordResult(id, name, roll)
     local s = self.session
-    if not s or s.id ~= id or not roll or not s.roster[name] or s.results[name] then return end
+    if not s or s.id ~= id or not roll or not s.roster[name] or s.results[name] or s.passed[name] then return end
     local penalty = PenaltyFor(name)
     s.results[name] = { roll = roll, penalty = penalty, score = roll - penalty }
+    self:CheckDone(id)
+end
+
+-- `name` clicked Pass (or let the popup run out) and sits this round out.
+function WR:RecordPass(id, name)
+    local s = self.session
+    if not s or s.id ~= id or not s.roster[name] or s.results[name] or s.passed[name] then return end
+    s.passed[name] = true
+    self:CheckDone(id)
+end
+
+function WR:CheckDone(id)
+    local s = self.session
+    if not s or s.id ~= id then return end
     for n in pairs(s.roster) do
-        if not s.results[n] then return end
+        if not s.results[n] and not s.passed[n] then return end
     end
     self:Finish(id)
 end
@@ -524,6 +554,7 @@ function WR:Finish(id)
     local s = self.session
     if not s or s.id ~= id then return end
     self.session = nil
+    self:HideGreedPopup(id)
 
     local list = {}
     for name, r in pairs(s.results) do
@@ -535,14 +566,19 @@ function WR:Finish(id)
         return a.name < b.name
     end)
 
-    local missing = {}
+    local missing, passed = {}, {}
     for name in pairs(s.roster) do
-        if not s.results[name] then missing[#missing + 1] = name end
+        if s.passed[name] then
+            passed[#passed + 1] = name
+        elseif not s.results[name] then
+            missing[#missing + 1] = name
+        end
     end
     table.sort(missing)
+    table.sort(passed)
 
     local rounds = s.rounds
-    rounds[#rounds + 1] = { list = list, missing = missing }
+    rounds[#rounds + 1] = { list = list, missing = missing, passed = passed }
 
     -- Tie for the highest score: automatically re-roll just those players.
     -- (Ties lower down don't matter.)
@@ -644,8 +680,12 @@ function WR:Announce()
             #rounds > 1 and " the tie-break" or "", w.score,
             pt and string.format(" (rolled %d, %s)", w.roll, pt) or ""))
     elseif #rounds[1].list == 0 then
-        self:Say("[Weighted Roll] Nobody rolled.")
-        return
+        local first = rounds[1]
+        if #first.missing == 0 and #(first.passed or {}) > 0 then
+            self:Say("[Weighted Roll] Everyone passed.")
+        else
+            self:Say("[Weighted Roll] Nobody rolled.")
+        end
     else
         self:Say("[Weighted Roll] Still tied after " .. (#rounds - 1) .. " re-rolls. No winner.")
     end
@@ -653,7 +693,7 @@ function WR:Announce()
     for i, round in ipairs(rounds) do
         local items = {}
         for _, r in ipairs(round.list) do items[#items + 1] = ChatRollText(r) end
-        self:SayList(i == 1 and "Rolls:" or ("Tie-break " .. (i - 1) .. ":"), items)
+        if #items > 0 then self:SayList(i == 1 and "Rolls:" or ("Tie-break " .. (i - 1) .. ":"), items) end
     end
 
     local first = rounds[1]
@@ -661,6 +701,11 @@ function WR:Announce()
         local names = {}
         for i, n in ipairs(first.missing) do names[i] = Short(n) end
         self:SayList("No roll:", names)
+    end
+    if first.passed and #first.passed > 0 then
+        local names = {}
+        for i, n in ipairs(first.passed) do names[i] = Short(n) end
+        self:SayList("Passed:", names)
     end
 end
 
@@ -681,12 +726,147 @@ function WR:DoRoll(id, initiator)
     RandomRoll(1, ROLL_MAX)
 end
 
+---------------------------------------------------------------------------
+-- Greed / Pass popup: a roll request asks before rolling. Greed does the
+-- /roll; Pass, or letting the timer run out, tells the clicker we sit it out.
+-- Tie-breaks skip it, since the tied players already chose Greed.
+---------------------------------------------------------------------------
+
+local function PopupButton(parent, label, texture, tip)
+    local b = CreateFrame("Button", nil, parent)
+    b:SetSize(32, 32)
+    b:SetNormalTexture(texture .. "-Up")
+    b:SetPushedTexture(texture .. "-Down")
+    b:SetHighlightTexture(texture .. "-Highlight", "ADD")
+    local text = b:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    text:SetPoint("TOP", b, "BOTTOM", 0, 0)
+    text:SetText(label)
+    b:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(label)
+        GameTooltip:AddLine(tip, 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    return b
+end
+
+function WR:CreateGreedPopup()
+    local f = CreateFrame("Frame", "WeightedRollGreedFrame", UIParent, BACKDROP_TEMPLATE)
+    f:SetSize(290, 84)
+    f:SetFrameStrata("DIALOG")
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetClampedToScreen(true)
+    if f.SetDontSavePosition then f:SetDontSavePosition(true) end
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", function(self)
+        self:StopMovingOrSizing()
+        local point, _, relPoint, x, y = self:GetPoint(1)
+        DB.greedPos = { point, relPoint, x, y }
+    end)
+    f:ClearAllPoints()
+    local pos = DB.greedPos
+    if pos then
+        f:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4])
+    else
+        f:SetPoint("BOTTOM", UIParent, "BOTTOM", 0, 300)
+    end
+    if f.SetBackdrop then
+        f:SetBackdrop({
+            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+            edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+            tile = true, tileSize = 32, edgeSize = 32,
+            insets = { left = 11, right = 12, top = 12, bottom = 11 },
+        })
+    end
+
+    local icon = f:CreateTexture(nil, "ARTWORK")
+    icon:SetSize(36, 36)
+    icon:SetPoint("TOPLEFT", 16, -16)
+    icon:SetTexture("Interface\\Buttons\\UI-GroupLoot-Dice-Up")
+
+    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    title:SetPoint("TOPLEFT", icon, "TOPRIGHT", 8, -2)
+    title:SetWidth(136)
+    title:SetJustifyH("LEFT")
+    title:SetWordWrap(false)
+    f.title = title
+
+    local bar = CreateFrame("StatusBar", nil, f)
+    bar:SetSize(136, 10)
+    bar:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
+    bar:SetStatusBarTexture("Interface\\TargetingFrame\\UI-StatusBar")
+    bar:SetStatusBarColor(1, 0.82, 0)
+    local barBg = bar:CreateTexture(nil, "BACKGROUND")
+    barBg:SetAllPoints()
+    barBg:SetColorTexture(0, 0, 0, 0.5)
+    f.bar = bar
+
+    local pass = PopupButton(f, "Pass", "Interface\\Buttons\\UI-GroupLoot-Pass",
+        "Sit this roll out. Not answering in time counts as passing too.")
+    pass:SetPoint("TOPRIGHT", -14, -14)
+    pass:SetScript("OnClick", function() WR:AnswerPopup(false) end)
+    local greed = PopupButton(f, "Greed", "Interface\\Buttons\\UI-GroupLoot-Coin",
+        "Roll for it (/roll 1-" .. ROLL_MAX .. ").")
+    greed:SetPoint("RIGHT", pass, "LEFT", -8, 0)
+    greed:SetScript("OnClick", function() WR:AnswerPopup(true) end)
+
+    f:SetScript("OnUpdate", function(self)
+        local left = self.expires - GetTime()
+        if left <= 0 then
+            WR:AnswerPopup(false)
+        else
+            self.bar:SetValue(left)
+        end
+    end)
+    f:Hide()
+    self.greedPopup = f
+    return f
+end
+
+-- Opens the popup for request `id` from `initiator`, replacing any open one
+-- (only one round runs at a time, so an open one is already over).
+function WR:ShowGreedPopup(id, initiator, seconds)
+    local f = self.greedPopup or self:CreateGreedPopup()
+    f.id, f.initiator = id, initiator
+    f.expires = GetTime() + seconds
+    f.title:SetText("Weighted Roll from " .. Short(initiator))
+    f.bar:SetMinMaxValues(0, seconds)
+    f.bar:SetValue(seconds)
+    f:Show()
+end
+
+-- Greed rolls; Pass tells the clicker (or records it, if we're the clicker).
+function WR:AnswerPopup(greed)
+    local f = self.greedPopup
+    if not f or not f:IsShown() then return end
+    f:Hide()
+    local id, initiator = f.id, f.initiator
+    if greed then
+        self:DoRoll(id, initiator)
+    elseif initiator == Me() then
+        self:RecordPass(id, Me())
+    else
+        Send("PAS\t" .. id)
+    end
+end
+
+-- Closes the popup without answering; `id` nil closes it whatever it's for.
+function WR:HideGreedPopup(id)
+    local f = self.greedPopup
+    if f and f:IsShown() and (not id or f.id == id) then f:Hide() end
+end
+
 function WR:OnAddonMessage(prefix, msg, channel, sender)
     if prefix ~= PREFIX or channel ~= "CHANNEL" or IsSecret(msg) or IsSecret(sender) then return end
     sender = FullName(sender)
     if not GetRoster()[sender] then return end -- strangers can join a custom channel; ignore them
-    self.hasAddon[sender] = true
     local cmd, a, b, c, d = strsplit("\t", msg)
+    -- Only a member whose addon proved it's on our version gets the popup
+    -- instead of being asked to /roll. Older versions would drop our requests.
+    if cmd == "PAS" then self.hasAddon[sender] = true end
 
     if cmd == "PEN" and a then
         local t = self.incoming[a] or {}
@@ -695,13 +875,19 @@ function WR:OnAddonMessage(prefix, msg, channel, sender)
 
     elseif cmd == "REQ" and a then
         if c ~= PROTO then
+            self.hasAddon[sender] = nil
             if not self.protoWarned[sender] then
                 self.protoWarned[sender] = true
                 Print("|cffff8000" .. Short(sender) .. " has a different version of Weighted Roll. "
                     .. "Rolls they start are ignored; everyone should update.|r")
             end
+            if sender ~= Me() and not self.answered[a] then
+                self.answered[a] = true
+                Print("|cffff8000" .. Short(sender) .. " started a roll. Type /roll yourself if you want in.|r")
+            end
             return
         end
+        self.hasAddon[sender] = true
         local pens = self.incoming[a] or {}
         self.incoming[a] = nil
         -- Someone else's round: rolls from now until it ends belong to it, and
@@ -712,23 +898,34 @@ function WR:OnAddonMessage(prefix, msg, channel, sender)
         end
         if self.answered[a] then return end
         self.answered[a] = true
+        self:HideGreedPopup() -- a popup still open belongs to an earlier round
         -- The initiator's list is the group's weights; adopt it so everyone matches.
         if sender ~= Me() then AdoptWeights(pens) end
         -- Tie-break requests list who should roll; everyone else sits it out.
         -- The last field lists players who already rolled just before the click.
-        local only, skip = select(5, strsplit("\t", msg))
+        local only, skip, seconds = select(5, strsplit("\t", msg))
         if only and only ~= "" and not ListHas(only, Me()) then return end
         if skip and ListHas(skip, Me()) then return end
-        self:DoRoll(a, sender)
+        if only and only ~= "" then
+            self:DoRoll(a, sender) -- tie-break: they already chose Greed
+        else
+            self:ShowGreedPopup(a, sender, tonumber(seconds) or 28)
+        end
 
     elseif cmd == "HEY" and a and sender ~= Me() then
-        -- Someone just joined. One member answers with the group's weights;
-        -- a random delay keeps everyone from answering at once.
+        -- Someone just joined. Older versions send no PROTO here.
+        self.hasAddon[sender] = (b == PROTO) or nil
+        -- One member answers with the group's weights; a random delay keeps
+        -- everyone from answering at once. Everyone says which version they're on.
         C_Timer.After(math.random() * 2, function()
+            Send("VER\t" .. PROTO)
             if WR.syncAnswered[a] then return end
             WR.syncAnswered[a] = true
             SendWeights("STA", a, (GetRoster()))
         end)
+
+    elseif cmd == "VER" and a and sender ~= Me() then
+        self.hasAddon[sender] = (a == PROTO) or nil
 
     elseif cmd == "STA" and a then
         self.syncAnswered[a] = true
@@ -747,10 +944,14 @@ function WR:OnAddonMessage(prefix, msg, channel, sender)
             self:RecordResult(a, sender, tonumber(b))
         end
 
+    elseif cmd == "PAS" and a then
+        self:RecordPass(a, sender)
+
 
     elseif cmd == "END" then
         -- That round is over; start logging /rolls again.
         self.roundUntil = 0
+        if a then self:HideGreedPopup(a) end
 
     elseif cmd == "RST" and sender ~= Me() then
         self:ResetWeights(true)
@@ -1071,7 +1272,12 @@ function WR:RefreshResults()
         if last.winner then
             add("|cffffd100Winner: " .. Short(last.winner.name) .. "|r")
         elseif #rounds[1].list == 0 then
-            add("|cffff8000Nobody rolled.|r")
+            local first = rounds[1]
+            if #first.missing == 0 and #(first.passed or {}) > 0 then
+                add("|cffff8000Everyone passed.|r")
+            else
+                add("|cffff8000Nobody rolled.|r")
+            end
         else
             add("|cffff8000Still tied after " .. (#rounds - 1) .. " re-rolls. No winner.|r")
         end
@@ -1086,6 +1292,9 @@ function WR:RefreshResults()
             end
             for _, name in ipairs(round.missing) do
                 add("|cff888888" .. Short(name) .. "  no roll|r")
+            end
+            for _, name in ipairs(round.passed or {}) do
+                add("|cff888888" .. Short(name) .. "  passed|r")
             end
             if round.tied then
                 add("|cffff8000Tie for highest: " .. table.concat(round.tied, ", ") .. "|r")
@@ -1227,10 +1436,10 @@ local NUMBER_OPTIONS = {
     { key = "cap", label = "Largest penalty", min = 0, max = 100,
       tip = "A player's penalty never goes past this." },
     { section = "Timing" },
-    { key = "timeout", label = "Wait when everyone has the addon", min = 1, max = 60, unit = "sec",
-      tip = "Seconds to collect rolls when nobody has to type /roll." },
+    { key = "timeout", label = "Time to choose Greed or Pass", min = 5, max = 60, unit = "sec",
+      tip = "Seconds players get to click Greed or Pass. The round ends sooner once everyone has." },
     { key = "wait", label = "Wait when someone types /roll", min = 1, max = 120, unit = "sec",
-      tip = "Seconds to collect rolls when someone has to /roll by hand." },
+      tip = "Seconds to collect rolls when someone has to /roll by hand (the longer of the two is used)." },
     { section = "Results popup" },
     { key = "fade", label = "Popup stays up", min = 0, max = 60, unit = "sec",
       tip = "Seconds before it fades. 0 keeps it up until you close it." },
@@ -1512,8 +1721,8 @@ SlashCmdList.WEIGHTEDROLL = function(input)
         Print("/wr reset - reset everyone's weights (synced to the group)")
         Print("/wr step <n> - penalty added per win (now " .. DB.step .. ")")
         Print("/wr cap <n> - largest possible penalty (now " .. DB.cap .. ")")
-        Print("/wr timeout <sec> - wait for rolls when everyone has the addon (now " .. DB.timeout .. ")")
-        Print("/wr wait <sec> - wait for rolls when someone has to /roll by hand (now " .. DB.wait .. ")")
+        Print("/wr timeout <sec> - time to click Greed or Pass (now " .. DB.timeout .. ")")
+        Print("/wr wait <sec> - wait for rolls when someone has to /roll by hand, if longer (now " .. DB.wait .. ")")
         Print("/wr fade <sec> - seconds the results popup stays up, 0 = until closed (now " .. DB.fade .. ")")
         Print("/wr minimap - show/hide the minimap button")
         Print("Move the results popup by dragging it, or in Edit Mode.")
@@ -1544,6 +1753,11 @@ WR:SetScript("OnEvent", function(self, event, ...)
         end
         DB.wins = DB.wins or {}
         if DB.floor ~= nil and DB.timeout == 5 then DB.timeout = 10 end -- version 1's default
+        if not DB.popupVersion then -- 2.7.0: the wait became time to click Greed or Pass
+            if DB.timeout == 10 then DB.timeout = 30 end
+            DB.popupVersion = 1
+        end
+        if DB.timeout < 5 then DB.timeout = 5 end -- the popup needs time to be answered
         DB.base, DB.floor = nil, nil -- settings from version 1
         DB.debug, DB.debugLog = nil, nil -- debug log from version 2.1.0
         DB.lootNeed, DB.lootGreed = nil, nil -- loot toggles from versions 2.4.0-2.5.0
