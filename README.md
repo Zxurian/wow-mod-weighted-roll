@@ -50,7 +50,7 @@ Unzip a release (from GitHub Releases or CurseForge) into `World of Warcraft/_fo
 
 ## Options
 
-Open the options panel from **Esc > Options > AddOns > Weighted Roll**, by shift-clicking the minimap button, or with `/wr options`. It has a slider and number box for each setting below, a checkbox for the minimap button, and buttons to reset everyone's weights, show the results, and restore the default settings. The **ChangeLog** button at the top right lists what changed in each version. It also opens by itself the first time you log in after an update. Changes take effect right away and are saved per character. Each roll uses the settings of the player who clicks Roll.
+Open the options panel from **Esc > Options > AddOns > Weighted Roll**, by shift-clicking the minimap button, or with `/wr options`. It has a slider and number box for each setting below, a checkbox for the minimap button, and buttons to reset everyone's weights, show the results, and restore the default settings. The **ChangeLog** button at the top right lists what changed in each version. It also opens by itself the first time you log in after an update. The **Simulate** button next to it opens a window where you can try a roll with four made-up players: click Roll, answer your own Greed / Pass popup, and have each player click Greed, click Pass, type `/roll`, or do nothing. Each player's **Addon** box sets whether they act as if they have the addon. Nothing is sent to your group and the real weights don't change. Changes take effect right away and are saved per character. Each roll uses the settings of the player who clicks Roll.
 
 ## Controls
 
@@ -64,6 +64,7 @@ Open the options panel from **Esc > Options > AddOns > Weighted Roll**, by shift
 | `/wr show` | Show the last results again |
 | `/wr options` | Open the options panel |
 | `/wr changelog` | Show what changed in each version |
+| `/wr sim` | Open the simulator (try a roll with made-up players) |
 | `/wr reset` | Reset all weights for the whole group |
 | `/wr step <n>` | Penalty added per win (default 10) |
 | `/wr cap <n>` | Largest possible penalty (default 90) |

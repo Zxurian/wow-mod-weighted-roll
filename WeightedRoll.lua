@@ -151,9 +151,10 @@ local function GetRoster()
     return roster, complete
 end
 
--- Points subtracted from this player's roll.
-local function PenaltyFor(name)
-    return math.min((DB.wins[name] or 0) * DB.step, DB.cap)
+-- Points subtracted from this player's roll. `wins` defaults to the real
+-- weights; the simulator passes its own copy.
+local function PenaltyFor(name, wins)
+    return math.min(((wins or DB.wins)[name] or 0) * DB.step, DB.cap)
 end
 
 ---------------------------------------------------------------------------
@@ -538,17 +539,18 @@ function WR:CheckDone(id)
 end
 
 -- If every group member is down at least N levels, take N levels off everyone.
--- Returns N (0 when nothing changed).
-function WR:Normalize(roster)
+-- Returns N (0 when nothing changed). `wins` defaults to the real weights.
+function WR:Normalize(roster, wins)
+    wins = wins or DB.wins
     local min
     for name in pairs(roster) do
-        local w = DB.wins[name] or 0
+        local w = wins[name] or 0
         if not min or w < min then min = w end
     end
     if not min or min <= 0 then return 0 end
     for name in pairs(roster) do
-        local w = DB.wins[name] - min
-        DB.wins[name] = (w > 0) and w or nil
+        local w = wins[name] - min
+        wins[name] = (w > 0) and w or nil
     end
     return min
 end
@@ -557,12 +559,9 @@ local function PenaltyText(penalty)
     return (penalty and penalty > 0) and ("-" .. penalty) or nil
 end
 
-function WR:Finish(id)
-    local s = self.session
-    if not s or s.id ~= id then return end
-    self.session = nil
-    self:HideGreedPopup(id)
-
+-- A finished round of session `s`: its results best first, plus who never
+-- rolled and who passed.
+local function BuildRound(s)
     local list = {}
     for name, r in pairs(s.results) do
         list[#list + 1] = { name = name, roll = r.roll, penalty = r.penalty, score = r.score }
@@ -583,9 +582,19 @@ function WR:Finish(id)
     end
     table.sort(missing)
     table.sort(passed)
+    return { list = list, missing = missing, passed = passed }
+end
 
+function WR:Finish(id)
+    local s = self.session
+    if not s or s.id ~= id then return end
+    self.session = nil
+    self:HideGreedPopup(id)
+
+    local round = BuildRound(s)
+    local list = round.list
     local rounds = s.rounds
-    rounds[#rounds + 1] = { list = list, missing = missing, passed = passed }
+    rounds[#rounds + 1] = round
 
     -- Tie for the highest score: automatically re-roll just those players.
     -- (Ties lower down don't matter.)
@@ -634,15 +643,19 @@ function WR:ResetWeights(silent)
     self:RefreshResults()
 end
 
--- Posts to party/raid chat, or just your chat window when solo.
+-- Posts to party/raid chat, or just your chat window when solo. While the
+-- simulator has `sayTo` set, lines go to it instead and nothing is sent.
 function WR:Say(msg)
+    if self.sayTo then return self.sayTo(msg) end
     local channel = GroupChannel()
     if channel then SendChatMessage(msg, channel) else Print(msg) end
 end
 
 -- Posts the winner line wrapped in star icons (recolored for addon users).
 function WR:SayWinner(text)
-    if GroupChannel() then
+    if self.sayTo then
+        self.sayTo(WIN_TAG .. " " .. WIN_COLOR .. text .. "|r")
+    elseif GroupChannel() then
         self:Say(WIN_ICON .. " [Weighted Roll] " .. text .. " " .. WIN_ICON)
     else
         DEFAULT_CHAT_FRAME:AddMessage(WIN_TAG .. " " .. WIN_COLOR .. text .. "|r")
@@ -676,8 +689,8 @@ local function ChatRollText(r)
     return Short(r.name) .. " [" .. r.score .. (pt and (" (" .. r.roll .. pt .. ")") or "") .. "]"
 end
 
-function WR:Announce()
-    local last = self.last
+function WR:Announce(last)
+    last = last or self.last
     if not last then return end
     local rounds, w = last.rounds, last.winner
 
@@ -823,7 +836,7 @@ function WR:CreateGreedPopup()
     f:SetScript("OnUpdate", function(self)
         local left = self.expires - GetTime()
         if left <= 0 then
-            WR:AnswerPopup(false)
+            WR:AnswerPopup(false, true)
         else
             self.bar:SetValue(left)
         end
@@ -835,23 +848,29 @@ end
 
 -- Opens the popup for request `id` from `initiator`, replacing any open one
 -- (only one round runs at a time, so an open one is already over).
-function WR:ShowGreedPopup(id, initiator, seconds)
+-- `sim` marks a popup opened by the simulator; its answer stays in the simulator.
+function WR:ShowGreedPopup(id, initiator, seconds, sim)
     local f = self.greedPopup or self:CreateGreedPopup()
-    f.id, f.initiator = id, initiator
+    f.id, f.initiator, f.sim = id, initiator, sim
     f.expires = GetTime() + seconds
-    f.title:SetText("Weighted Roll from " .. Short(initiator))
+    f.title:SetText(sim and "Simulated roll" or ("Weighted Roll from " .. Short(initiator)))
     f.bar:SetMinMaxValues(0, seconds)
     f.bar:SetValue(seconds)
+    -- Above the simulator window when it's the simulator's.
+    f:SetFrameStrata(sim and "FULLSCREEN_DIALOG" or "DIALOG")
     f:Show()
+    f:Raise()
 end
 
 -- Greed rolls; Pass tells the clicker (or records it, if we're the clicker).
-function WR:AnswerPopup(greed)
+function WR:AnswerPopup(greed, timedOut)
     local f = self.greedPopup
     if not f or not f:IsShown() then return end
     f:Hide()
     local id, initiator = f.id, f.initiator
-    if greed then
+    if f.sim then
+        self:SimAnswerMine(id, greed, timedOut)
+    elseif greed then
         self:DoRoll(id, initiator)
     elseif initiator == Me() then
         self:RecordPass(id, Me())
@@ -1265,53 +1284,79 @@ function WR:ShowResults()
     self:RefreshResults()
 end
 
+-- The results window's lines for a finished roll (`last`), passed one by one to `add`.
+local function AddRoundLines(add, last)
+    local rounds = last.rounds
+    if last.winner then
+        add("|cffffd100Winner: " .. Short(last.winner.name) .. "|r")
+    elseif #rounds[1].list == 0 then
+        local first = rounds[1]
+        if #first.missing == 0 and #(first.passed or {}) > 0 then
+            add("|cffff8000Everyone passed.|r")
+        else
+            add("|cffff8000Nobody rolled.|r")
+        end
+    else
+        add("|cffff8000Still tied after " .. (#rounds - 1) .. " re-rolls. No winner.|r")
+    end
+    for i, round in ipairs(rounds) do
+        add(" ")
+        if i > 1 then add("|cffffd100Tie-break " .. (i - 1) .. "|r") end
+        for rank, r in ipairs(round.list) do
+            local color = (last.winner and i == #rounds and r.name == last.winner.name) and "|cff00ff00" or "|cffffffff"
+            local pt = PenaltyText(r.penalty)
+            add(string.format("%d. %s%s|r  %d%s", rank, color, Short(r.name), r.score,
+                pt and string.format("  |cff888888(rolled %d)|r  |cffff6060%s|r", r.roll, pt) or ""))
+        end
+        for _, name in ipairs(round.missing) do
+            add("|cff888888" .. Short(name) .. "  no roll|r")
+        end
+        for _, name in ipairs(round.passed or {}) do
+            add("|cff888888" .. Short(name) .. "  passed|r")
+        end
+        if round.tied then
+            add("|cffff8000Tie for highest: " .. table.concat(round.tied, ", ") .. "|r")
+        end
+    end
+    if last.leveled > 0 then
+        add(" ")
+        add(string.format("|cff40c0ffEveryone was down at least -%d, so it was removed from everyone.|r",
+            last.leveled * DB.step))
+    end
+end
+
+-- Everyone's penalty for the next roll, from `wins` (the real weights by default).
+local function AddPenaltyLines(add, wins, header)
+    wins = wins or DB.wins
+    local weighted = {}
+    for name, w in pairs(wins) do
+        if w > 0 then weighted[#weighted + 1] = { name = name, penalty = PenaltyFor(name, wins) } end
+    end
+    table.sort(weighted, function(a, b)
+        if a.penalty ~= b.penalty then return a.penalty > b.penalty end
+        return a.name < b.name
+    end)
+    add("|cffffd100" .. (header or "Penalties for the next roll") .. "|r")
+    if #weighted == 0 then
+        add("|cff888888None. Everyone's roll counts in full.|r")
+    else
+        for _, w in ipairs(weighted) do
+            add(string.format("%s  |cffff6060%s|r", Short(w.name), PenaltyText(w.penalty) or "0"))
+        end
+        add("|cff888888Everyone else: none|r")
+    end
+end
+
 function WR:RefreshResults()
     local f = self.frame
     if not f or not f:IsShown() then return end
     local lines = {}
     local function add(s) lines[#lines + 1] = s end
 
-    local last = self.last
-    if not last then
+    if not self.last then
         add("No rolls yet. Left-click the minimap dice to roll for the group.")
     else
-        local rounds = last.rounds
-        if last.winner then
-            add("|cffffd100Winner: " .. Short(last.winner.name) .. "|r")
-        elseif #rounds[1].list == 0 then
-            local first = rounds[1]
-            if #first.missing == 0 and #(first.passed or {}) > 0 then
-                add("|cffff8000Everyone passed.|r")
-            else
-                add("|cffff8000Nobody rolled.|r")
-            end
-        else
-            add("|cffff8000Still tied after " .. (#rounds - 1) .. " re-rolls. No winner.|r")
-        end
-        for i, round in ipairs(rounds) do
-            add(" ")
-            if i > 1 then add("|cffffd100Tie-break " .. (i - 1) .. "|r") end
-            for rank, r in ipairs(round.list) do
-                local color = (last.winner and i == #rounds and r.name == last.winner.name) and "|cff00ff00" or "|cffffffff"
-                local pt = PenaltyText(r.penalty)
-                add(string.format("%d. %s%s|r  %d%s", rank, color, Short(r.name), r.score,
-                    pt and string.format("  |cff888888(rolled %d)|r  |cffff6060%s|r", r.roll, pt) or ""))
-            end
-            for _, name in ipairs(round.missing) do
-                add("|cff888888" .. Short(name) .. "  no roll|r")
-            end
-            for _, name in ipairs(round.passed or {}) do
-                add("|cff888888" .. Short(name) .. "  passed|r")
-            end
-            if round.tied then
-                add("|cffff8000Tie for highest: " .. table.concat(round.tied, ", ") .. "|r")
-            end
-        end
-        if last.leveled > 0 then
-            add(" ")
-            add(string.format("|cff40c0ffEveryone was down at least -%d, so it was removed from everyone.|r",
-                last.leveled * DB.step))
-        end
+        AddRoundLines(add, self.last)
     end
 
     local loot = self.lastLoot
@@ -1322,25 +1367,8 @@ function WR:RefreshResults()
             LOOT_KIND_LABEL[loot.kind] or "loot roll"))
     end
 
-    -- Weights for the next roll
-    local weighted = {}
-    for name, wins in pairs(DB.wins) do
-        if wins > 0 then weighted[#weighted + 1] = { name = name, penalty = PenaltyFor(name) } end
-    end
-    table.sort(weighted, function(a, b)
-        if a.penalty ~= b.penalty then return a.penalty > b.penalty end
-        return a.name < b.name
-    end)
     add(" ")
-    add("|cffffd100Penalties for the next roll|r")
-    if #weighted == 0 then
-        add("|cff888888None. Everyone's roll counts in full.|r")
-    else
-        for _, w in ipairs(weighted) do
-            add(string.format("%s  |cffff6060%s|r", Short(w.name), PenaltyText(w.penalty) or "0"))
-        end
-        add("|cff888888Everyone else: none|r")
-    end
+    AddPenaltyLines(add)
 
     f.text:SetText(table.concat(lines, "\n"))
     f.child:SetHeight(f.text:GetStringHeight() + 4)
@@ -1602,6 +1630,9 @@ function WR:CreateOptionsPanel()
     local changelog = CreateButton(panel, "ChangeLog", 100, function() WR:ShowChangelog() end)
     changelog:SetPoint("TOPRIGHT", -16, -14)
 
+    local simulate = CreateButton(panel, "Simulate", 100, function() WR:ShowSimulator() end)
+    simulate:SetPoint("RIGHT", changelog, "LEFT", -8, 0)
+
     local intro = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
     intro:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
     intro:SetWidth(580)
@@ -1692,6 +1723,579 @@ function WR:OpenOptions()
     else
         Print("Couldn't open the options window. Use /wr help for the slash commands.")
     end
+end
+
+---------------------------------------------------------------------------
+-- Simulator: try a roll with made-up group members. It follows the same
+-- rules as a real roll (popup, early /rolls, passes, tie-breaks, penalties),
+-- but nothing leaves the Simulate window: no addon messages, no group chat,
+-- no real /roll, and the real weights never change. It keeps its own copy of
+-- the weights, so simulated wins carry over to the next simulated roll until
+-- Reset.
+---------------------------------------------------------------------------
+
+local SIM_PLAYERS = {
+    { name = "Sim Ashby", wins = 0 },
+    { name = "Sim Brook", wins = 1 },
+    { name = "Sim Corrin", wins = 2 },
+    { name = "Sim Dace", wins = 0 },
+}
+local SIM_LOG_MAX = 300
+
+local function SimRoster()
+    local roster = { [Me()] = true }
+    for _, p in ipairs(SIM_PLAYERS) do roster[p.name] = true end
+    return roster
+end
+
+-- You always have the addon; a made-up player has it when their box is ticked.
+local function SimHasAddon(sim, name)
+    return name == Me() or sim.addon[name] == true
+end
+
+-- ", scores 67 (-20)" when a penalty applies.
+local function ScoreNote(r)
+    if not r then return "" end
+    local pt = PenaltyText(r.penalty)
+    return pt and string.format(", scores %d (%s)", r.score, pt) or ""
+end
+
+function WR:SimReset()
+    local sim = self.sim
+    if sim and sim.session then self:HideGreedPopup(sim.session.id) end
+    -- The "has the addon" boxes stay as they were.
+    sim = { wins = {}, log = {}, rollLog = {}, addon = sim and sim.addon or {}, counter = sim and sim.counter or 0 }
+    self.sim = sim
+    sim.wins[Me()] = DB.wins[Me()]
+    for _, p in ipairs(SIM_PLAYERS) do sim.wins[p.name] = (p.wins > 0) and p.wins or nil end
+    self:SimLog("|cff888888Simulated roll with you and four made-up players. Nothing is sent to the group, "
+        .. "no real /roll is made, and your real weights don't change.|r")
+    self:SimRefresh()
+end
+
+function WR:SimLog(line)
+    local log = self.sim.log
+    log[#log + 1] = line
+    while #log > SIM_LOG_MAX do table.remove(log, 1) end
+    local f = self.simFrame
+    if f and f:IsShown() then
+        f.logText:SetText(table.concat(log, "\n"))
+        f.logChild:SetHeight(f.logText:GetStringHeight() + 4)
+        C_Timer.After(0, function() f.logScroll:SetVerticalScroll(f.logScroll:GetVerticalScrollRange()) end)
+    end
+end
+
+-- Runs fn with group chat redirected into the simulator log.
+function WR:SimChat(fn)
+    self.sayTo = function(msg) WR:SimLog("|cffaaaaff[Group chat]|r " .. msg) end
+    local ok, err = pcall(fn)
+    self.sayTo = nil
+    if not ok then geterrorhandler()(err) end
+end
+
+-- You clicked Roll.
+function WR:SimStart()
+    if self.sim.session then return end
+    self:SimStartRound(SimRoster(), {})
+end
+
+function WR:SimStartRound(roster, rounds)
+    local sim = self.sim
+    sim.counter = sim.counter + 1
+    local id = "sim" .. sim.counter
+
+    -- /rolls from the last few seconds count (first round only).
+    local early = {}
+    if #rounds == 0 then
+        local now = GetTime()
+        for _, e in ipairs(sim.rollLog) do
+            if roster[e.name] and not early[e.name] and now - e.time <= EARLY_ROLL_SECONDS then
+                local penalty = PenaltyFor(e.name, sim.wins)
+                early[e.name] = { roll = e.roll, penalty = penalty, score = e.roll - penalty }
+            end
+        end
+    end
+    wipe(sim.rollLog)
+
+    local s = { id = id, roster = roster, results = early, passed = {}, idle = {}, rounds = rounds }
+    sim.session = s
+
+    self:SimLog(" ")
+    self:SimLog(#rounds == 0 and "|cff33ff99You click Roll.|r" or ("|cff33ff99Tie-break " .. #rounds .. " starts.|r"))
+
+    local earlyNames = {}
+    for name in pairs(early) do earlyNames[#earlyNames + 1] = name end
+    table.sort(earlyNames)
+    if #earlyNames > 0 then
+        local items = {}
+        for i, name in ipairs(earlyNames) do items[i] = Short(name) .. " " .. early[name].roll end
+        self:SimChat(function() WR:SayList("[Weighted Roll] Already rolled, counting it:", items) end)
+    end
+
+    local seconds = DB.timeout
+    if #rounds == 0 then
+        if not early[Me()] then self:ShowGreedPopup(id, Me(), self:PopupSeconds(), true) end
+        -- Addon users get the popup; everyone else is asked to /roll, and the
+        -- round waits longer for them, like a real one.
+        local popups, manual = {}, {}
+        for name in pairs(roster) do
+            if not early[name] then
+                if SimHasAddon(sim, name) then popups[#popups + 1] = name else manual[#manual + 1] = name end
+            end
+        end
+        table.sort(popups)
+        table.sort(manual)
+        if #popups > 0 then
+            local names = {}
+            for i, name in ipairs(popups) do names[i] = (name == Me()) and "you" or Short(name) end
+            self:SimLog("|cff888888Greed / Pass popup opens for: " .. table.concat(names, ", ") .. "|r")
+        end
+        if #manual > 0 then
+            seconds = math.max(DB.timeout, DB.wait)
+            local names = {}
+            for i, name in ipairs(manual) do names[i] = Short(name) end
+            self:SimChat(function()
+                WR:SayList(string.format("[Weighted Roll] Rolling! Type /roll now (%ds):", seconds), names)
+            end)
+        end
+        -- Popups nobody answered run out, which counts as a pass.
+        C_Timer.After(self:PopupSeconds(), function() WR:SimPopupsRanOut(id) end)
+    else
+        -- Addon users re-roll by themselves; anyone without it has to /roll again.
+        local auto, manual = {}, {}
+        for name in pairs(roster) do
+            if SimHasAddon(sim, name) then auto[#auto + 1] = name else manual[#manual + 1] = name end
+        end
+        table.sort(auto)
+        table.sort(manual)
+        if #manual > 0 then
+            seconds = math.max(DB.timeout, DB.wait)
+            local names = {}
+            for i, name in ipairs(manual) do names[i] = Short(name) end
+            self:SimChat(function()
+                WR:SayList(string.format("[Weighted Roll] Tie-break! Type /roll now (%ds):", seconds), names)
+            end)
+        end
+        for _, name in ipairs(auto) do
+            local roll = math.random(1, ROLL_MAX)
+            local r = self:SimRecord(id, name, roll)
+            self:SimLog(Short(name) .. " re-rolls automatically: " .. roll .. ScoreNote(r))
+        end
+    end
+
+    s.ends = GetTime() + seconds
+    C_Timer.After(seconds, function() WR:SimFinish(id, true) end)
+    self:SimRefresh()
+    self:SimCheckDone(id)
+end
+
+-- The made-up addon users' popups run out: anyone who hasn't answered passes.
+-- (Your own popup times out by itself.)
+function WR:SimPopupsRanOut(id)
+    local sim = self.sim
+    local s = sim.session
+    if not s or s.id ~= id or #s.rounds > 0 then return end
+    local names = {}
+    for name in pairs(s.roster) do
+        if name ~= Me() and SimHasAddon(sim, name) and not s.results[name] and not s.passed[name] then
+            names[#names + 1] = name
+        end
+    end
+    table.sort(names)
+    for _, name in ipairs(names) do
+        s.passed[name] = true
+        s.idle[name] = nil
+        self:SimLog(Short(name) .. "'s popup ran out, which counts as a pass.")
+    end
+    self:SimRefresh()
+    self:SimCheckDone(id)
+end
+
+-- Ticks or unticks a made-up player's "has the addon" box. Not during a roll.
+function WR:SimSetAddon(name, on)
+    local sim = self.sim
+    if not sim.session then
+        sim.addon[name] = on or nil
+        self:SimLog(Short(name) .. (on and " now has the addon." or " no longer has the addon."))
+    end
+    self:SimRefresh()
+end
+
+-- Records a roll if it counts; returns the result, or nil if it doesn't.
+function WR:SimRecord(id, name, roll)
+    local s = self.sim.session
+    if not s or s.id ~= id or not s.roster[name] or s.results[name] or s.passed[name] then return nil end
+    local penalty = PenaltyFor(name, self.sim.wins)
+    local r = { roll = roll, penalty = penalty, score = roll - penalty }
+    s.results[name] = r
+    s.idle[name] = nil
+    return r
+end
+
+-- Ends the round once everyone has rolled or passed. Anyone doing nothing
+-- holds it open until the timer runs out, like a real round.
+function WR:SimCheckDone(id)
+    local s = self.sim.session
+    if not s or s.id ~= id then return end
+    for name in pairs(s.roster) do
+        if not s.results[name] and not s.passed[name] then return end
+    end
+    self:SimFinish(id)
+end
+
+-- A simulated player does something. action: "greed", "pass", "roll", "nothing".
+function WR:SimAction(name, action)
+    local sim = self.sim
+    local s = sim.session
+    local open = s and s.roster[name] and not s.results[name] and not s.passed[name]
+    -- Only addon users get the popup, and only in the first round.
+    local popup = open and #s.rounds == 0 and SimHasAddon(sim, name)
+
+    if action == "greed" then
+        if not popup then return end
+        local roll = math.random(1, ROLL_MAX)
+        local r = self:SimRecord(s.id, name, roll)
+        self:SimLog(Short(name) .. " clicks Greed and rolls " .. roll .. ScoreNote(r))
+    elseif action == "pass" then
+        if not popup then return end
+        s.passed[name] = true
+        s.idle[name] = nil
+        self:SimLog(Short(name) .. " clicks Pass.")
+    elseif action == "roll" then
+        local roll = math.random(1, ROLL_MAX)
+        local line = string.format("%s types /roll: rolls %d (1-%d)", Short(name), roll, ROLL_MAX)
+        if not s then
+            sim.rollLog[#sim.rollLog + 1] = { name = name, roll = roll, time = GetTime() }
+            line = line .. string.format(" |cff888888- no roll running; it counts if you click Roll within %ds|r",
+                EARLY_ROLL_SECONDS)
+        elseif open then
+            line = line .. ScoreNote(self:SimRecord(s.id, name, roll))
+        else
+            local why = not s.roster[name] and "not in this tie-break"
+                or s.passed[name] and "already passed" or "only the first roll counts"
+            line = line .. " |cff888888- doesn't count (" .. why .. ")|r"
+        end
+        self:SimLog(line)
+    elseif action == "nothing" then
+        if not open or s.idle[name] then return end
+        s.idle[name] = true
+        if popup then
+            self:SimLog(Short(name) .. " does nothing. Their popup will run out, which counts as a pass.")
+        else
+            self:SimLog(Short(name) .. " does nothing. The round waits for the timer.")
+        end
+    end
+
+    self:SimRefresh()
+    if s then self:SimCheckDone(s.id) end
+end
+
+-- Your answer to the simulated Greed / Pass popup.
+function WR:SimAnswerMine(id, greed, timedOut)
+    local s = self.sim and self.sim.session
+    if not s or s.id ~= id or s.results[Me()] or s.passed[Me()] then return end
+    if greed then
+        local roll = math.random(1, ROLL_MAX)
+        self:SimLog("You click Greed and roll " .. roll .. ScoreNote(self:SimRecord(id, Me(), roll)))
+    else
+        s.passed[Me()] = true
+        self:SimLog(timedOut and "Your popup ran out, which counts as a pass." or "You click Pass.")
+    end
+    self:SimRefresh()
+    self:SimCheckDone(id)
+end
+
+-- Same as WR:Finish, but on the simulator's copy of everything.
+function WR:SimFinish(id, timedOut)
+    local sim = self.sim
+    local s = sim and sim.session
+    if not s or s.id ~= id then return end
+    sim.session = nil
+    self:HideGreedPopup(id)
+    if timedOut then self:SimLog("|cff888888Time's up.|r") end
+
+    local round = BuildRound(s)
+    local list, rounds = round.list, s.rounds
+    rounds[#rounds + 1] = round
+
+    if list[2] and list[2].score == list[1].score then
+        local tied, names = {}, {}
+        for _, r in ipairs(list) do
+            if r.score == list[1].score then
+                tied[r.name] = true
+                names[#names + 1] = Short(r.name)
+            end
+        end
+        round.tied = names
+        if #rounds <= MAX_TIEBREAKS then
+            self:SimChat(function()
+                WR:Say(string.format("[Weighted Roll] %s tied with %d. Re-rolling them...",
+                    table.concat(names, " and "), list[1].score))
+            end)
+            self:SimStartRound(tied, rounds)
+            return
+        end
+    end
+
+    local winner = not round.tied and list[1] or nil
+    local leveled = 0
+    if winner then
+        sim.wins[winner.name] = (sim.wins[winner.name] or 0) + 1
+        leveled = self:Normalize(SimRoster(), sim.wins)
+    end
+    local last = { rounds = rounds, winner = winner, leveled = leveled }
+
+    local function add(line) WR:SimLog(line) end
+    self:SimLog(" ")
+    self:SimLog("|cffffd100Chat|r")
+    self:SimChat(function() WR:Announce(last) end)
+    self:SimLog(" ")
+    self:SimLog("|cffffd100Results popup|r")
+    AddRoundLines(add, last)
+    self:SimLog(" ")
+    AddPenaltyLines(add, sim.wins, "Simulated penalties for the next roll (real weights unchanged)")
+    self:SimRefresh()
+end
+
+-- "Ends now" button: the timer runs out early.
+function WR:SimEndNow()
+    local s = self.sim.session
+    if s then self:SimFinish(s.id, true) end
+end
+
+local SIM_ACTIONS = {
+    { key = "greed", label = "Greed", width = 58,
+      tip = "Clicks Greed on the popup. Needs the addon box ticked; first round only." },
+    { key = "pass", label = "Pass", width = 52,
+      tip = "Clicks Pass on the popup. Needs the addon box ticked; first round only." },
+    { key = "roll", label = "/roll", width = 52,
+      tip = "Types /roll in chat. It counts whether or not they have the addon. Before you click Roll, it counts "
+          .. "if you click Roll within " .. EARLY_ROLL_SECONDS .. " seconds. Without the addon, they have to /roll "
+          .. "again in a tie-break." },
+    { key = "nothing", label = "Nothing", width = 68,
+      tip = "Never answers. With the addon, their popup runs out and counts as a pass. Without it, the round "
+          .. "waits for the timer and lists them under No roll." },
+}
+
+function WR:CreateSimFrame()
+    local f = CreateFrame("Frame", "WeightedRollSimulator", UIParent, BACKDROP_TEMPLATE)
+    f:SetSize(600, 500)
+    f:SetPoint("CENTER")
+    f:SetFrameStrata("FULLSCREEN_DIALOG") -- above the Settings window it's opened from
+    f:SetToplevel(true)
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    f:SetClampedToScreen(true)
+    if f.SetBackdrop then
+        f:SetBackdrop({
+            bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+            edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+            tile = true, tileSize = 32, edgeSize = 32,
+            insets = { left = 11, right = 12, top = 12, bottom = 11 },
+        })
+    end
+    tinsert(UISpecialFrames, "WeightedRollSimulator") -- Escape closes it
+
+    local title = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    title:SetPoint("TOP", 0, -18)
+    title:SetText("Weighted Roll Simulator")
+
+    local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT", -6, -6)
+
+    local start = CreateButton(f, "Click Roll", 100, function() WR:SimStart() end)
+    start:SetPoint("TOPLEFT", 22, -48)
+    start:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText("Click Roll")
+        GameTooltip:AddLine("Starts a simulated roll, the same as clicking the minimap dice. "
+            .. "Your Greed / Pass popup opens; your real weights don't change.", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    start:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    local endNow = CreateButton(f, "End now", 80, function() WR:SimEndNow() end)
+    endNow:SetPoint("LEFT", start, "RIGHT", 6, 0)
+    local reset = CreateButton(f, "Reset", 70, function() WR:SimReset() end)
+    reset:SetPoint("LEFT", endNow, "RIGHT", 6, 0)
+    local status = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    status:SetPoint("LEFT", reset, "RIGHT", 14, 0)
+    status:SetJustifyH("LEFT")
+    f.start, f.endNow, f.status = start, endNow, status
+
+    local headAddon = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    headAddon:SetPoint("TOPLEFT", 18, -82)
+    headAddon:SetText("Addon")
+    local headName = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    headName:SetPoint("TOPLEFT", 56, -82)
+    headName:SetText("Player")
+    local headPen = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    headPen:SetPoint("TOPLEFT", 150, -82)
+    headPen:SetText("Penalty")
+    local headDo = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    headDo:SetPoint("TOPLEFT", 206, -82)
+    headDo:SetText("Do")
+    local headNow = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    headNow:SetPoint("TOPLEFT", 460, -82)
+    headNow:SetText("This round")
+
+    -- One row for you, then one per made-up player.
+    f.rows = {}
+    local names = { false }
+    for _, p in ipairs(SIM_PLAYERS) do names[#names + 1] = p.name end
+    for i, name in ipairs(names) do
+        local y = -98 - (i - 1) * 26
+        local row = {}
+        row.name = name or nil
+        row.label = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        -- Ticked: this player has the addon (you always do).
+        row.check = CreateCheck(f, "", function(checked) if name then WR:SimSetAddon(name, checked) end end)
+        row.check:SetPoint("TOPLEFT", 20, y + 1)
+        row.check:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetText("Has the addon")
+            GameTooltip:AddLine(name and ("Ticked: " .. Short(name) .. " gets the Greed / Pass popup and re-rolls by "
+                .. "themselves in a tie-break. Unticked: they're asked to /roll. Can't change during a roll.")
+                or "You always have it.", 1, 1, 1, true)
+            GameTooltip:Show()
+        end)
+        row.check:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        if not name then
+            row.check:SetChecked(true)
+            row.check:Disable()
+        end
+        row.label:SetPoint("TOPLEFT", 56, y - 5)
+        row.label:SetWidth(90)
+        row.label:SetJustifyH("LEFT")
+        row.label:SetWordWrap(false)
+        row.label:SetText(name and Short(name) or "You")
+        row.penalty = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        row.penalty:SetPoint("TOPLEFT", 150, y - 5)
+        row.buttons = {}
+        if name then
+            local x = 206
+            for _, a in ipairs(SIM_ACTIONS) do
+                local b = CreateButton(f, a.label, a.width, function() WR:SimAction(name, a.key) end)
+                b:SetPoint("TOPLEFT", x, y)
+                b:SetScript("OnEnter", function(self)
+                    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                    GameTooltip:SetText(a.label)
+                    GameTooltip:AddLine(a.tip, 1, 1, 1, true)
+                    GameTooltip:Show()
+                end)
+                b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+                row.buttons[a.key] = b
+                x = x + a.width + 4
+            end
+        else
+            local hint = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+            hint:SetPoint("TOPLEFT", 206, y - 6)
+            hint:SetText("Answer with the Greed / Pass popup")
+        end
+        row.state = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+        row.state:SetPoint("TOPLEFT", 460, y - 5)
+        row.state:SetWidth(120)
+        row.state:SetJustifyH("LEFT")
+        row.state:SetWordWrap(false)
+        f.rows[i] = row
+    end
+
+    local logLabel = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    logLabel:SetPoint("TOPLEFT", 24, -98 - #names * 26 - 8)
+    logLabel:SetText("What happens")
+
+    local scroll = CreateFrame("ScrollFrame", "WeightedRollSimulatorScroll", f, "UIPanelScrollFrameTemplate")
+    scroll:SetPoint("TOPLEFT", logLabel, "BOTTOMLEFT", 0, -6)
+    scroll:SetPoint("BOTTOMRIGHT", -40, 20)
+    local child = CreateFrame("Frame", nil, scroll)
+    child:SetSize(530, 10)
+    scroll:SetScrollChild(child)
+    local text = child:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    text:SetPoint("TOPLEFT")
+    text:SetWidth(530)
+    text:SetJustifyH("LEFT")
+    text:SetJustifyV("TOP")
+    text:SetSpacing(2)
+    f.logScroll, f.logChild, f.logText = scroll, child, text
+
+    -- Keeps the countdown and the early-roll notes current.
+    f:SetScript("OnUpdate", function(self, elapsed)
+        self.sinceRefresh = (self.sinceRefresh or 0) + elapsed
+        if self.sinceRefresh >= 0.25 then WR:SimRefresh() end
+    end)
+    f:SetScript("OnShow", function() WR:SimRefresh() end)
+
+    self.simFrame = f
+end
+
+-- What a player has done so far, for the "This round" column.
+local function SimState(sim, name)
+    local s = sim.session
+    if s then
+        if not s.roster[name] then return "|cff888888not in tie-break|r" end
+        local r = s.results[name]
+        if r then
+            local pt = PenaltyText(r.penalty)
+            return "|cff00ff00" .. r.score .. "|r" .. (pt and ("  |cff888888(" .. r.roll .. pt .. ")|r") or "")
+        end
+        if s.passed[name] then return "|cff888888passed|r" end
+        if s.idle[name] then return "|cff888888doing nothing|r" end
+        return "|cffffd100waiting...|r"
+    end
+    local now = GetTime()
+    for _, e in ipairs(sim.rollLog) do -- oldest first: only the first one counts
+        if e.name == name and now - e.time <= EARLY_ROLL_SECONDS then
+            return string.format("rolled %d |cff888888(%ds)|r", e.roll, math.ceil(EARLY_ROLL_SECONDS - (now - e.time)))
+        end
+    end
+    return ""
+end
+
+function WR:SimRefresh()
+    local f, sim = self.simFrame, self.sim
+    if not f or not f:IsShown() or not sim then return end
+    f.sinceRefresh = 0
+    local s = sim.session
+    if s then
+        f.start:Disable()
+        f.endNow:Enable()
+        f.status:SetText(string.format("%s: |cffffd100%ds|r left", #s.rounds == 0 and "Rolling" or ("Tie-break " .. #s.rounds),
+            math.max(0, math.ceil(s.ends - GetTime()))))
+    else
+        f.start:Enable()
+        f.endNow:Disable()
+        f.status:SetText("|cff888888No roll running.|r")
+    end
+    for _, row in ipairs(f.rows) do
+        local name = row.name or Me()
+        row.penalty:SetText("|cffff6060" .. (PenaltyText(PenaltyFor(name, sim.wins)) or "") .. "|r")
+        row.state:SetText(SimState(sim, name))
+        if row.name then
+            local hasAddon = SimHasAddon(sim, name)
+            row.check:SetChecked(hasAddon)
+            if s then row.check:Disable() else row.check:Enable() end
+            local open = s and s.roster[name] and not s.results[name] and not s.passed[name]
+            local popup = open and #s.rounds == 0 and hasAddon
+            for key, b in pairs(row.buttons) do
+                local on = (key == "roll") or (key == "nothing" and open and not s.idle[name])
+                    or ((key == "greed" or key == "pass") and popup)
+                if on then b:Enable() else b:Disable() end
+            end
+        end
+    end
+end
+
+function WR:ShowSimulator()
+    if not self.simFrame then self:CreateSimFrame() end
+    if not self.sim then self:SimReset() end
+    local f = self.simFrame
+    f:Show()
+    f:Raise()
+    f.logText:SetText(table.concat(self.sim.log, "\n"))
+    f.logChild:SetHeight(f.logText:GetStringHeight() + 4)
+    self:SimRefresh()
 end
 
 ---------------------------------------------------------------------------
@@ -1828,6 +2432,8 @@ SlashCmdList.WEIGHTEDROLL = function(input)
         WR:OpenOptions()
     elseif cmd == "changelog" then
         WR:ShowChangelog()
+    elseif cmd == "sim" or cmd == "simulate" then
+        WR:ShowSimulator()
     elseif OPTION_BY_KEY[cmd] then
         SetNumber(cmd, arg)
     elseif cmd == "minimap" then
@@ -1839,6 +2445,7 @@ SlashCmdList.WEIGHTEDROLL = function(input)
         Print("/wr show - show the results window")
         Print("/wr options - open the options panel (also in Esc > Options > AddOns)")
         Print("/wr changelog - show what's new in each version")
+        Print("/wr sim - try a roll with made-up players (nothing is sent, weights don't change)")
         Print("/wr reset - reset everyone's weights (synced to the group)")
         Print("/wr step <n> - penalty added per win (now " .. DB.step .. ")")
         Print("/wr cap <n> - largest possible penalty (now " .. DB.cap .. ")")
