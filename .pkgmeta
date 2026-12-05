@@ -5,8 +5,6 @@ manual-changelog:
   markup-type: markdown
 
 ignore:
-  - README.md
-  - CHANGELOG.md
   - docs
   - dist
   - tools

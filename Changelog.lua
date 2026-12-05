@@ -3,6 +3,10 @@ local _, ns = ...
 ns.changelog = [==[
 # Changelog
 
+## 2.10.0
+
+- The download now includes the README and the changelog.
+
 ## 2.9.1
 
 - New look for the results popup, the changelog and the simulator: a dark panel with a gold edge, and a title bar with the dice icon.
