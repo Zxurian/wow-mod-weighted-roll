@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.1.0
+
+- The **Reset everyone's weights** button moved from the options panel to the bottom of the results popup, under everyone's penalties. Right-click the minimap button to open the popup. `/wr reset` still works too.
+- The options panel no longer has a **Show results** button. Right-click the minimap button or type `/wr show` to open the results popup.
+
 ## 3.0.0
 
 - The addon no longer joins a hidden chat channel. It now talks to the other addons in your group with addon messages sent to the party, raid or instance group, the way other group addons do. These never show in anyone's chat.

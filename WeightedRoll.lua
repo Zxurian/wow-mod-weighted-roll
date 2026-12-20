@@ -719,6 +719,14 @@ local function SkinWindow(f, titleText, titleFont)
     return title, close
 end
 
+local function CreateButton(parent, text, width, onClick)
+    local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
+    b:SetSize(width, 22)
+    b:SetText(text)
+    b:SetScript("OnClick", onClick)
+    return b
+end
+
 ---------------------------------------------------------------------------
 -- Greed / Pass popup: a roll request asks before rolling. Greed does the
 -- /roll; Pass, or letting the timer run out, tells the clicker we sit it out.
@@ -1156,7 +1164,7 @@ end
 
 function WR:CreateResultsFrame()
     local f = CreateFrame("Frame", "WeightedRollFrame", UIParent, BACKDROP_TEMPLATE)
-    f:SetSize(300, 340)
+    f:SetSize(300, 368)
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
     f:EnableMouse(true)
@@ -1173,7 +1181,12 @@ function WR:CreateResultsFrame()
 
     local scroll = CreateFrame("ScrollFrame", "WeightedRollScroll", f, "UIPanelScrollFrameTemplate")
     scroll:SetPoint("TOPLEFT", 14, -40)
-    scroll:SetPoint("BOTTOMRIGHT", -32, 12)
+    scroll:SetPoint("BOTTOMRIGHT", -32, 42)
+
+    local reset = CreateButton(f, "Reset everyone's weights", 190, function()
+        StaticPopup_Show("WEIGHTEDROLL_RESET")
+    end)
+    reset:SetPoint("BOTTOM", 0, 12)
 
     local child = CreateFrame("Frame", nil, scroll)
     child:SetSize(240, 10)
@@ -1611,14 +1624,6 @@ local function CreateCheck(parent, text, onClick)
     return check
 end
 
-local function CreateButton(parent, text, width, onClick)
-    local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
-    b:SetSize(width, 22)
-    b:SetText(text)
-    b:SetScript("OnClick", onClick)
-    return b
-end
-
 function WR:CreateOptionsPanel()
     local panel = CreateFrame("Frame")
     panel.name = "Weighted Roll"
@@ -1675,22 +1680,10 @@ function WR:CreateOptionsPanel()
     lootIntro:SetText("The game still decides who gets the item. Winning it adds a penalty, "
         .. "the same as winning a weighted roll, whichever button the winner pressed.")
 
-    local actions = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    actions:SetPoint("TOPLEFT", lootIntro, "BOTTOMLEFT", 0, -18)
-    actions:SetText("Actions")
-
-    local reset = CreateButton(panel, "Reset everyone's weights", 190, function()
-        StaticPopup_Show("WEIGHTEDROLL_RESET")
-    end)
-    reset:SetPoint("TOPLEFT", actions, "BOTTOMLEFT", 0, -10)
-
-    local show = CreateButton(panel, "Show results", 120, function() WR:ShowResults() end)
-    show:SetPoint("LEFT", reset, "RIGHT", 8, 0)
-
     local defaults = CreateButton(panel, "Restore default settings", 180, function()
         WR:RestoreDefaultOptions()
     end)
-    defaults:SetPoint("LEFT", show, "RIGHT", 8, 0)
+    defaults:SetPoint("TOPLEFT", lootIntro, "BOTTOMLEFT", 0, -18)
 
     panel:SetScript("OnShow", function() WR:RefreshOptions() end)
 
