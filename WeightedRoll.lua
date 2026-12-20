@@ -2,8 +2,8 @@
 -- One player clicks the minimap button; every group member running the addon
 -- does their own real /roll (1-100) and reports the result back to that player.
 -- Group members without the addon type /roll themselves; the clicker's addon
--- reads their roll from chat. All addon traffic goes over a hidden custom chat
--- channel shared by the group. Every win gives the winner a penalty that is
+-- reads their roll from chat. Addon traffic is sent as addon messages to the
+-- group (party, raid or instance), which no one sees in chat. Every win gives the winner a penalty that is
 -- subtracted from their later rolls (0 -> -10 -> -20 ...). Once every group
 -- member is down at least one level, that shared level is removed from
 -- everyone. A player keeps their weight for as long as they stay in the group;
@@ -32,7 +32,7 @@ local function TitleWithVersion()
 end
 
 local PREFIX = "WRoll"          -- addon message prefix (max 16 chars)
-local PROTO = "3"               -- protocol version, bumped on breaking changes
+local PROTO = "4"               -- protocol version, bumped on breaking changes
 local ROLL_MAX = 100            -- everyone does a plain /roll (1-100)
 local PENDING_TTL = 30          -- seconds a client waits for its own roll to show in chat
 local EARLY_ROLL_SECONDS = 20   -- a /roll made this long before Roll is clicked still counts
@@ -158,54 +158,8 @@ local function PenaltyFor(name, wins)
 end
 
 ---------------------------------------------------------------------------
--- Hidden chat channel
--- Everyone in the group with the addon joins the same custom channel, named
--- from a hash of the group leader's name. Addon messages travel over it.
--- It is removed from every chat window and its notices are filtered out.
+-- Chat filters
 ---------------------------------------------------------------------------
-
-local CHANNEL_PATTERN = "^WRoll%d+$"
-
-local function Hash(str)
-    local h = 5381
-    for i = 1, #str do h = (h * 33 + str:byte(i)) % 2147483647 end
-    return h
-end
-
-local function GroupLeader()
-    if IsInRaid() then
-        for i = 1, GetNumGroupMembers() do
-            local unit = "raid" .. i
-            if UnitIsGroupLeader(unit) then return UnitKey(unit) end
-        end
-    elseif IsInGroup() then
-        if UnitIsGroupLeader("player") then return Me() end
-        for i = 1, GetNumSubgroupMembers() do
-            local unit = "party" .. i
-            if UnitIsGroupLeader(unit) then return UnitKey(unit) end
-        end
-    end
-end
-
-local function IsOurChannelName(name)
-    if type(name) ~= "string" or IsSecret(name) then return false end
-    return name:match(CHANNEL_PATTERN) ~= nil or name:match("^%d+%. (WRoll%d+)$") ~= nil
-end
-
-local function HideFromChatFrames(name)
-    local remove = ChatFrame_RemoveChannel or (ChatFrameUtil and ChatFrameUtil.RemoveChannel)
-    if not remove then return end
-    for i = 1, (NUM_CHAT_WINDOWS or 10) do
-        local cf = _G["ChatFrame" .. i]
-        if cf then pcall(remove, cf, name) end
-    end
-end
-
--- Swallow join/leave/notice lines for our channel in every chat window.
-local function ChannelFilter(_, _, ...)
-    local channelString, channelBase = select(4, ...), select(9, ...)
-    if IsOurChannelName(channelBase) or IsOurChannelName(channelString) then return true end
-end
 
 -- The winner line goes out as "{rt1} [Weighted Roll] Bob wins with 67! {rt1}", so
 -- everyone sees star icons around it. Chat can't carry colors, so addon users
@@ -226,47 +180,17 @@ end
 local function InstallChatFilters()
     local add = ChatFrame_AddMessageEventFilter or (ChatFrameUtil and ChatFrameUtil.AddMessageEventFilter)
     if not add then return end
-    for _, event in ipairs({ "CHAT_MSG_CHANNEL", "CHAT_MSG_CHANNEL_NOTICE", "CHAT_MSG_CHANNEL_NOTICE_USER",
-                             "CHAT_MSG_CHANNEL_JOIN", "CHAT_MSG_CHANNEL_LEAVE" }) do
-        add(event, ChannelFilter)
-    end
     for _, event in ipairs({ "CHAT_MSG_PARTY", "CHAT_MSG_PARTY_LEADER", "CHAT_MSG_RAID", "CHAT_MSG_RAID_LEADER",
                              "CHAT_MSG_INSTANCE_CHAT", "CHAT_MSG_INSTANCE_CHAT_LEADER" }) do
         add(event, WinnerFilter)
     end
 end
 
--- Join the channel for the current group, leaving any stale WRoll channels.
-function WR:UpdateChannel()
-    local leader = GroupLeader()
-    local want = leader and ("WRoll" .. Hash(leader:lower())) or nil
-
-    local list = { GetChannelList() }
-    for i = 2, #list, 3 do
-        local name = list[i]
-        if type(name) == "string" and name:match(CHANNEL_PATTERN) and name ~= want then
-            LeaveChannelByName(name)
-        end
-    end
-
-    self.channel = want
-    if want and GetChannelName(want) == 0 then
-        JoinTemporaryChannel(want)
-    end
-    if want then HideFromChatFrames(want) end
-end
-
-function WR:ChannelID()
-    if not self.channel then return nil end
-    local id = GetChannelName(self.channel)
-    if id and id > 0 then return id end
-end
-
--- Sends one addon message over the hidden channel. Returns false on failure.
+-- Sends one addon message to the group. Returns false on failure.
 local function Send(msg)
-    local id = WR:ChannelID()
-    if not id then return false end
-    local result = SendAddonMessage(PREFIX, msg, "CHANNEL", id)
+    local channel = GroupChannel()
+    if not channel then return false end
+    local result = SendAddonMessage(PREFIX, msg, channel)
     if result == nil or result == true then return true end
     return Enum ~= nil and Enum.SendAddonMessageResult ~= nil and result == Enum.SendAddonMessageResult.Success
 end
@@ -337,9 +261,8 @@ end
 
 function WR:RequestSync(tries)
     if not IsInGroup() then return end
-    if self:ChannelID() then
-        Send("HEY\t" .. string.format("%d%03d", GetServerTime(), math.random(0, 999)) .. "\t" .. PROTO)
-    elseif tries > 0 then
+    if not Send("HEY\t" .. string.format("%d%03d", GetServerTime(), math.random(0, 999)) .. "\t" .. PROTO)
+        and tries > 0 then
         C_Timer.After(1, function() WR:RequestSync(tries - 1) end)
     end
 end
@@ -377,11 +300,10 @@ function WR:StartRoll()
         self:StartRound({ [Me()] = true }, {})
         return
     end
-    if not self:ChannelID() then self:UpdateChannel() end
     if self:StartRound(GetRoster(), {}) then Print("Rolling for the group...") end
 end
 
--- Group members in `roster` we haven't heard from over the hidden channel.
+-- Group members in `roster` whose addon we haven't heard from.
 -- They have to type /roll themselves.
 function WR:WithoutAddon(roster)
     local list = {}
@@ -422,8 +344,8 @@ function WR:StartRound(roster, rounds)
             for name in pairs(roster) do names[#names + 1] = name end
             only = table.concat(names, ",")
         end
-        -- Send everyone's weights, then the request itself. Messages on one
-        -- channel arrive in order, so PEN always lands before REQ.
+        -- Send everyone's weights, then the request itself. Addon messages to
+        -- the group arrive in order, so PEN always lands before REQ.
         -- Always the whole group's weights, even for a tie-break, since every
         -- receiver adopts this list as the group's weights.
         -- Our own copy of REQ comes back to us and makes us roll too.
@@ -448,7 +370,7 @@ function WR:StartRound(roster, rounds)
             end
         else
             -- Fall back to reading everyone's /roll from chat.
-            Print("|cffff8000Couldn't reach the other addons over the hidden channel. Everyone will need to /roll.|r")
+            Print("|cffff8000Couldn't reach the other addons. Everyone will need to /roll.|r")
             for name in pairs(roster) do
                 if name ~= Me() and not early[name] then manual[#manual + 1] = name end
             end
@@ -980,9 +902,10 @@ function WR:HideGreedPopup(id)
 end
 
 function WR:OnAddonMessage(prefix, msg, channel, sender)
-    if prefix ~= PREFIX or channel ~= "CHANNEL" or IsSecret(msg) or IsSecret(sender) then return end
+    if prefix ~= PREFIX or IsSecret(msg) or IsSecret(sender) then return end
+    if channel ~= "PARTY" and channel ~= "RAID" and channel ~= "INSTANCE_CHAT" then return end
     sender = FullName(sender)
-    if not GetRoster()[sender] then return end -- strangers can join a custom channel; ignore them
+    if not GetRoster()[sender] then return end -- only listen to our own group
     local cmd, a, b, c, d = strsplit("\t", msg)
     -- Only a member whose addon proved it's on our version gets the popup
     -- instead of being asked to /roll. Older versions would drop our requests.
@@ -1121,8 +1044,8 @@ end
 -- The server rolls and picks the winner; an addon can't change that. Every
 -- client with the addon reads the "won" line from loot chat and gives the
 -- winner a win, the same as winning a weighted roll, whichever button
--- (Need, Greed, Disenchant, Transmog) they pressed. Nothing is sent over the
--- channel: each client counts on its own, and the weights the clicker sends
+-- (Need, Greed, Disenchant, Transmog) they pressed. Nothing is sent to the
+-- group: each client counts on its own, and the weights the clicker sends
 -- with the next weighted roll bring anyone who missed one back in line.
 ---------------------------------------------------------------------------
 
@@ -2520,8 +2443,6 @@ WR:RegisterEvent("CHAT_MSG_SYSTEM")
 WR:RegisterEvent("CHAT_MSG_LOOT")
 WR:RegisterEvent("PLAYER_ENTERING_WORLD")
 WR:RegisterEvent("GROUP_ROSTER_UPDATE")
-WR:RegisterEvent("PARTY_LEADER_CHANGED")
-WR:RegisterEvent("CHAT_MSG_CHANNEL_NOTICE")
 
 WR:SetScript("OnEvent", function(self, event, ...)
     if event == "ADDON_LOADED" then
@@ -2553,22 +2474,18 @@ WR:SetScript("OnEvent", function(self, event, ...)
         self:HookEditMode()
         self:CheckChangelog(self.freshInstall)
     elseif event == "PLAYER_ENTERING_WORLD" then
-        -- Give the default channels a moment to join first.
-        C_Timer.After(5, function()
-            WR:UpdateChannel()
-            WR:UpdateMembership()
-        end)
-    elseif event == "GROUP_ROSTER_UPDATE" then
-        self:UpdateChannel()
-        self:UpdateMembership()
-    elseif event == "PARTY_LEADER_CHANGED" then
-        self:UpdateChannel()
-    elseif event == "CHAT_MSG_CHANNEL_NOTICE" then
-        -- A chat window may add the channel back when the join completes.
-        local channelBase = select(9, ...)
-        if self.channel and IsOurChannelName(channelBase) and channelBase == self.channel then
-            HideFromChatFrames(self.channel)
+        -- Versions before 3.0 talked over a hidden "WRoll<number>" channel.
+        -- Leave it if an older version joined it this session.
+        local list = { GetChannelList() }
+        for i = 2, #list, 3 do
+            local name = list[i]
+            if type(name) == "string" and not IsSecret(name) and name:match("^WRoll%d+$") then
+                LeaveChannelByName(name)
+            end
         end
+        self:UpdateMembership()
+    elseif event == "GROUP_ROSTER_UPDATE" then
+        self:UpdateMembership()
     elseif event == "CHAT_MSG_ADDON" then
         if DB then self:OnAddonMessage(...) end
     elseif event == "CHAT_MSG_SYSTEM" then

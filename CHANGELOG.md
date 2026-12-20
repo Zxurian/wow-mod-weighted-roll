@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.0.0
+
+- The addon no longer joins a hidden chat channel. It now talks to the other addons in your group with addon messages sent to the party, raid or instance group, the way other group addons do. These never show in anyone's chat.
+- This fixes General (and other channels) sometimes moving to a different number, which happened when the hidden channel joined before General, for example right after logging in or inside a dungeon. If General is still on the wrong number, log out and back in once.
+- **Everyone in the group needs to update to 3.0.0.** Version 3 and older versions can't hear each other: each side treats the other as not having the addon and asks them to `/roll` by hand.
+
 ## 2.10.0
 
 - The download now includes the README and the changelog.
