@@ -1,6 +1,6 @@
 ## Interface: 16001
 ## Title: Weighted Roll
-## Notes: One click has your whole group roll (addon users choose Greed or Pass; others /roll; a /roll from the last 20 seconds counts), collects the results, and subtracts a penalty from each winner's later rolls. Winning a Need/Greed loot roll counts as a win too.
+## Notes: Rolls for your whole group with one click: for an item (Ctrl+Shift+Left-click it), a chest, or anything you name. Addon users choose Need, Greed or Pass (Need beats Greed); others /roll. Each winner gets a penalty on later rolls, and the roll's starter can undo it. Winning a game loot roll counts as a win too.
 ## Author: zxurian
 ## Version: @project-version@
 ## SavedVariables: WeightedRollDB

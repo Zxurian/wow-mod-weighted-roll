@@ -1,0 +1,5 @@
+<Bindings>
+    <Binding name="WEIGHTEDROLL_HOVERED" header="WEIGHTEDROLL" category="ADDONS">
+        WeightedRoll_RollHovered()
+    </Binding>
+</Bindings>

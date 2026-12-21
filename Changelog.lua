@@ -3,6 +3,17 @@ local _, ns = ...
 ns.changelog = [==[
 # Changelog
 
+## 3.2.0
+
+- **Every roll now says what it's for.** Hover over an item and **Ctrl+Shift+Left-click** it to roll for that item: everyone's window shows the item's icon and name, and hovering the icon shows its tooltip. Change the click under **Item roll hotkey** in the options, or bind a key in **Esc > Key Bindings > AddOns > Weighted Roll** and press it while hovering an item.
+- **Left-click the minimap dice** for a **Chest roll** ("Rolling for Chest"). **Right-click** it to type what the roll is for ("Rolling on ..."), or use `/wr on <text>`. **Ctrl-click** shows the last results (that used to be right-click).
+- The roll window now has **Need**, **Greed** and **Pass**. **Need beats Greed**, like the game's loot rolls: if anyone rolls Need, only Need rolls can win. Winning gives the same penalty either way. A `/roll` from someone without the addon counts as Greed.
+- Rolled just before the roll started? You now get the window too, showing your kept roll: Need or Greed says how it counts, Pass withdraws it, and not answering keeps it as Greed.
+- Chat and the results popup say what was rolled for and whether the winner picked Need or Greed.
+- New **Undo last roll** button in the results popup, for the player who started the roll: the winner loses the win, a removed shared level goes back on, and the group gets the corrected weights. Only the latest roll, and only once.
+- The simulator has Need too.
+- **Everyone in the group needs to update to 3.2.0.** Older versions are treated as not having the addon and asked to `/roll`.
+
 ## 3.1.0
 
 - The **Reset everyone's weights** button moved from the options panel to the bottom of the results popup, under everyone's penalties. Right-click the minimap button to open the popup. `/wr reset` still works too.

@@ -1,0 +1,131 @@
+local H = dofile("tools/test/harness.lua")
+local LINK = "|cffa335ee|Hitem:19019::::::::60:::::|h[Shiny Sword]|h|r"
+
+local function skipField(req)
+    return select(6, strsplit("\t", req)) or ""
+end
+
+H.test("item roll sends SUB before REQ", function()
+    local WR = H.addonGroup()
+    WR:StartRoll({ kind = "item", value = LINK })
+    local id = H.lastReqId()
+    local subAt, reqAt
+    for i, m in ipairs(H.sent) do
+        if m == "SUB\t" .. id .. "\titem\t" .. LINK then subAt = i end
+        if m:find("^REQ\t" .. id) then reqAt = i end
+    end
+    H.ok(subAt and reqAt and subAt < reqAt, "SUB comes before REQ")
+    H.eq(H.chat[1], "[Weighted Roll] Rolling for " .. LINK)
+end)
+
+H.test("chest is the default subject", function()
+    local WR = H.addonGroup()
+    WR:StartRoll()
+    H.eq(H.chat[1], "[Weighted Roll] Rolling for Chest")
+    H.eq(#H.sentOf("SUB"), 1)
+    H.ok(H.sentOf("SUB")[1]:find("\tchest\t", 1, true), "SUB kind is chest")
+end)
+
+H.test("text subject start line", function()
+    local WR = H.addonGroup()
+    WR:StartRoll({ kind = "text", value = "Onyxia head" })
+    H.eq(H.chat[1], "[Weighted Roll] Rolling on Onyxia head")
+end)
+
+H.test("receiver passes subject to popup", function()
+    local WR = H.addonGroup({ "Bob Smith", "Me Self", "Cat Jones" })
+    H.addon("Me Self", "SUB\t123\titem\t" .. LINK)
+    H.addon("Me Self", "REQ\t123\t100\t5\t\t\t28")
+    H.eq(WR.greedPopup.subject.kind, "item")
+    H.eq(WR.greedPopup.subject.value, LINK)
+end)
+
+H.test("early roller gets kept popup and KND sets kind", function()
+    local WR = H.addonGroup()
+    H.roll("Bob Smith", 87)
+    WR:StartRoll()
+    local id = H.lastReqId()
+    H.ok(skipField(H.sentOf("REQ")[1]):find("Bob Smith=87", 1, true), "skip lists Bob's kept roll")
+    H.ok(WR.session.keep["Bob Smith"], "waiting for Bob's choice")
+    H.addon("Bob Smith", "KND\t" .. id .. "\tN")
+    H.eq(WR.session.results["Bob Smith"].kind, "N")
+    H.eq(WR.session.keep["Bob Smith"], nil)
+end)
+
+H.test("receiver in skip gets kept popup", function()
+    local WR = H.addonGroup({ "Bob Smith", "Me Self", "Cat Jones" })
+    H.addon("Me Self", "SUB\t123\tchest\t")
+    H.addon("Me Self", "REQ\t123\t100\t5\t\tBob Smith=87\t28")
+    H.ok(WR.greedPopup:IsShown(), "popup shown")
+    H.eq(WR.greedPopup.kept, 87)
+end)
+
+H.test("early roller pass withdraws roll", function()
+    local WR = H.addonGroup()
+    H.roll("Bob Smith", 87)
+    WR:StartRoll()
+    local id = H.lastReqId()
+    H.addon("Bob Smith", "PAS\t" .. id)
+    H.eq(WR.session.results["Bob Smith"], nil)
+    H.eq(WR.session.passed["Bob Smith"], true)
+end)
+
+H.test("everyone early waits for answers", function()
+    local WR = H.addonGroup()
+    H.roll("Me Self", 10)
+    H.roll("Bob Smith", 20)
+    H.roll("Cat Jones", 30)
+    WR:StartRoll()
+    H.deliver()
+    local id = H.lastReqId()
+    H.runTimers(0)
+    H.ok(WR.session ~= nil, "round still open")
+    H.addon("Bob Smith", "KND\t" .. id .. "\tN")
+    H.addon("Cat Jones", "KND\t" .. id .. "\tG")
+    H.ok(WR.session ~= nil, "still waiting for me")
+    WR:ConfirmKept(id, "Me Self", "G")
+    H.ok(WR.session == nil, "finished")
+    H.eq(WR.last.winner.name, "Bob Smith")
+end)
+
+H.test("unanswered kept roll stays greed", function()
+    local WR = H.addonGroup()
+    H.roll("Bob Smith", 87)
+    WR:StartRoll()
+    local id = H.lastReqId()
+    WR:DoRoll(id, "Me Self", "G")
+    H.roll("Me Self", 5)
+    H.addon("Cat Jones", "PAS\t" .. id)
+    H.runTimers()
+    local found
+    for _, r in ipairs(WR.last.rounds[1].list) do
+        if r.name == "Bob Smith" then found = r end
+    end
+    H.ok(found, "Bob's kept roll counted")
+    H.eq(found.kind, "G")
+    H.eq(WR.last.winner.name, "Bob Smith")
+end)
+
+H.test("winner line names subject and kind", function()
+    local WR = H.addonGroup()
+    WR:StartRoll({ kind = "item", value = LINK })
+    local id = H.lastReqId()
+    WR:DoRoll(id, "Me Self", "N")
+    H.roll("Me Self", 50)
+    H.addon("Bob Smith", "PAS\t" .. id)
+    H.addon("Cat Jones", "PAS\t" .. id)
+    H.ok(H.findChat("wins " .. LINK .. " (Need) with 50", true), "winner line")
+end)
+
+H.test("chest winner line", function()
+    local WR = H.addonGroup()
+    WR:StartRoll()
+    local id = H.lastReqId()
+    WR:DoRoll(id, "Me Self", "G")
+    H.roll("Me Self", 50)
+    H.addon("Bob Smith", "PAS\t" .. id)
+    H.addon("Cat Jones", "PAS\t" .. id)
+    H.ok(H.findChat("Me Self wins the Chest (Greed) with 50", true), "winner line")
+end)
+
+H.done()

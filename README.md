@@ -1,24 +1,32 @@
 # Weighted Roll
 
-A **WoW: Forever** addon (interface 16001) that rolls for the whole group with one click, with a weighting system that spreads wins around.
+A **WoW: Forever** addon (interface 16001) that rolls for the whole group with one click, for an item, a chest or anything you name, with Need / Greed / Pass and a weighting system that spreads wins around.
 
 ## How it works
 
-1. **Everyone does a plain `/roll` (1-100).** Weighting is a penalty that's subtracted from the roll afterwards, so nobody needs a special range.
-2. **The addon is optional.** Players with it talk to each other with addon messages sent to the group, which never show in anyone's chat, and get a **Greed / Pass** window (see the next step). Players without it just type `/roll`, and the clicker's addon reads their roll from chat.
-3. **Whoever clicks Roll is in charge of that roll.** They left-click the minimap dice (or type `/wr`), and the request goes out to the other addons in the group. If anyone in the group doesn't have the addon, the clicker's addon posts in party/raid chat who needs to type `/roll`.
-   - **Greed or Pass:** everyone with the addon, the clicker included, gets a small window like the game's loot roll: "Weighted Roll from Alice", a countdown bar, and **Greed** and **Pass** buttons. Greed does your `/roll`. Pass sits this roll out, and so does not answering before the bar runs out (30 seconds by default). Handy for chests and anything else not everyone wants. You can drag the window wherever you like.
-   - Tie-break re-rolls don't ask again: the tied players already chose Greed, so they roll automatically.
-4. **Rolled a moment too early? It still counts.** Anyone in the group who did a plain `/roll` in the 20 seconds before Roll was clicked keeps that roll and isn't asked again (no Greed / Pass window). The addon says so in party/raid chat (`Already rolled, counting it: Bob 87`). If they rolled more than once in those 20 seconds, only the first one counts. If everyone already rolled, the results come out right away. Rolls made during an earlier weighted roll are never reused.
-5. **Only a player's first `/roll` counts.** A roll with a different range (like `/roll 50`) is ignored, and the addon asks that player to use a plain `/roll`. Rolls older than 20 seconds and rolls by players who aren't in the round are ignored.
-6. The clicker's addon waits 30 seconds, or longer if the `/roll` wait (20 seconds) is set higher and someone has to type `/roll` (it finishes early once everyone has rolled or passed). Then it:
-   - **Posts the results to party/raid chat:** the winner, every score with the roll and penalty behind it (e.g. `Bob 67 (87-20)`), who passed (`Passed: Bob`), and anyone without the addon who didn't roll. If everyone passes, it just says `Everyone passed.`
+1. **Every roll says what it's for.** There are three kinds:
+   - **Item roll:** hover over an item and **Ctrl+Shift+Left-click** it (in your bags, the loot window, the character pane or a chat link). You can change the click in the options, or bind a key in **Esc > Key Bindings > AddOns > Weighted Roll** and press it while hovering an item. Everyone's window shows that item's icon and name, and hovering the icon shows the item's tooltip.
+   - **Chest roll:** left-click the minimap dice (or type `/wr`). The window says "Rolling for Chest".
+   - **"Rolling on..." roll:** right-click the minimap dice, type what it's for and press Enter (or type `/wr on <text>`). The window says "Rolling on <your text>".
+2. **Everyone does a plain `/roll` (1-100).** Weighting is a penalty that's subtracted from the roll afterwards, so nobody needs a special range.
+3. **The addon is optional.** Players with it talk to each other with addon messages sent to the group, which never show in anyone's chat, and get a **Need / Greed / Pass** window (see the next step). Players without it just type `/roll`, and the clicker's addon reads their roll from chat.
+4. **Whoever starts the roll is in charge of it.** The request goes out to the other addons in the group, and the clicker's addon posts what it's for in party/raid chat (`[Weighted Roll] Rolling for [Shiny Sword]`). If anyone in the group doesn't have the addon, it also posts who needs to type `/roll`.
+   - **Need, Greed or Pass:** everyone with the addon, the clicker included, gets a window like the game's loot roll: the item (or chest, or text), "from Alice", a countdown bar, and **Need**, **Greed** and **Pass** buttons. Need and Greed both do your `/roll`. Pass sits this roll out, and so does not answering before the bar runs out (30 seconds by default). You can drag the window wherever you like.
+   - **Need beats Greed**, like the game's own loot rolls. If anyone rolled Need, only the Need rolls can win; the Greed rolls are still shown. If nobody did, the Greed rolls compete. The addon doesn't judge who should press which: that's up to your group.
+   - A `/roll` typed by a player without the addon counts as **Greed**.
+   - Tie-break re-rolls don't ask again: the tied players roll automatically, and keep the Need or Greed they had.
+5. **Rolled a moment too early? It still counts.** Anyone in the group who did a plain `/roll` in the 20 seconds before the roll started keeps that roll, and the addon says so in party/raid chat (`Already rolled, counting it: Bob 87`). Players with the addon still get the window, showing "Your roll: 87 (kept)": **Need** or **Greed** says how that roll counts (no new roll), **Pass** withdraws it, and not answering keeps it as Greed. If they rolled more than once in those 20 seconds, only the first one counts. Rolls made during an earlier weighted roll are never reused.
+6. **Only a player's first `/roll` counts.** A roll with a different range (like `/roll 50`) is ignored, and the addon asks that player to use a plain `/roll`. Rolls older than 20 seconds and rolls by players who aren't in the round are ignored.
+7. The clicker's addon waits 30 seconds, or longer if the `/roll` wait (20 seconds) is set higher and someone has to type `/roll` (it finishes early once everyone has rolled or passed). Then it:
+   - **Posts the results to party/raid chat:** the winner, what they won and whether it was Need or Greed (`Bob wins [Shiny Sword] (Need) with 67 (rolled 87, -20)!`), every score with the roll and penalty behind it (e.g. `Bob [67 (87-20) Need]`), who passed (`Passed: Bob`), and anyone without the addon who didn't roll. If everyone passes, it just says `Everyone passed.`
    - **Shows a popup** with the same details plus everyone's penalty for the next roll. It stays up for 10 seconds, then fades out (change this in the options). Hovering over it keeps it open.
-7. **Weighting:** each win adds a 10-point penalty to the winner's later rolls (`0` → `-10` → `-20` …). The largest penalty is `-90`. Both numbers can be changed in the options.
-8. **Shared level removed:** when everyone in the group is down at least one level, that level comes off everyone.
-9. **Ties:** only a tie for the highest score matters. The tied players automatically re-roll (players without the addon are asked to `/roll` again) until one wins, and the popup and chat show every tie-break round. If it's still tied after 5 re-rolls, there's no winner. Ties lower down are ignored.
-10. **The game's own loot rolls (Need / Greed) count as wins too.** See [Using it with the game's loot rolls](#using-it-with-the-games-loot-rolls) below.
-11. **Weights last as long as you're in the group.** Leaving clears your weight, and players who join partway through get the current weights automatically. Anyone with the addon can be the next clicker.
+8. **Weighting:** each win adds a 10-point penalty to the winner's later rolls (`0` → `-10` → `-20` …), whether they won with Need or Greed. The largest penalty is `-90`. Both numbers can be changed in the options.
+9. **Shared level removed:** when everyone in the group is down at least one level, that level comes off everyone.
+10. **Ties:** only a tie for the highest score matters (a Greed roll can't tie a Need roll). The tied players automatically re-roll (players without the addon are asked to `/roll` again) until one wins, and the popup and chat show every tie-break round. If it's still tied after 5 re-rolls, there's no winner. Ties lower down are ignored.
+11. **Undo:** the player who started a roll can take it back with **Undo last roll** at the bottom of the results popup. The winner loses that win, a shared level that came off goes back on, and the new weights go to the whole group. Only the latest roll can be undone, and only once: as soon as anyone starts a new roll, the button turns off. Game loot-roll wins aren't affected.
+12. **The game's own loot rolls (Need / Greed) count as wins too.** See [Using it with the game's loot rolls](#using-it-with-the-games-loot-rolls) below.
+13. **Weights last as long as you're in the group.** Leaving clears your weight, and players who join partway through get the current weights automatically. Anyone with the addon can start the next roll.
+14. **Everyone in the group needs version 3.2.0 or later.** Older versions can't take part in a 3.2.0 roll: they're treated as not having the addon and asked to `/roll`.
 
 ### Example (players A, B, C, D)
 
@@ -50,17 +58,22 @@ Unzip a release (from GitHub Releases or CurseForge) into `World of Warcraft/_fo
 
 ## Options
 
-Open the options panel from **Esc > Options > AddOns > Weighted Roll**, by shift-clicking the minimap button, or with `/wr options`. It has a slider and number box for each setting below, a checkbox for the minimap button, and a button to restore the default settings. To reset everyone's weights, use the **Reset everyone's weights** button at the bottom of the results popup (right-click the minimap button to open it) or `/wr reset`. The **ChangeLog** button at the top right lists what changed in each version. It also opens by itself the first time you log in after an update. The **Simulate** button next to it opens a window where you can try a roll with four made-up players: click Roll, answer your own Greed / Pass popup, and have each player click Greed, click Pass, type `/roll`, or do nothing. Each player's **Addon** box sets whether they act as if they have the addon. Nothing is sent to your group and the real weights don't change. Changes take effect right away and are saved per character. Each roll uses the settings of the player who clicks Roll.
+Open the options panel from **Esc > Options > AddOns > Weighted Roll**, by shift-clicking the minimap button, or with `/wr options`. It has a slider and number box for each setting below, a checkbox for the minimap button, the **item roll hotkey** (two buttons: the modifiers, Ctrl+Shift by default or Off, and the mouse button, Left by default; click to step through the choices, right-click to step back), and a button to restore the default settings. To reset everyone's weights, use the **Reset everyone's weights** button at the bottom of the results popup (ctrl-click the minimap button to open it) or `/wr reset`. The **ChangeLog** button at the top right lists what changed in each version. It also opens by itself the first time you log in after an update. The **Simulate** button next to it opens a window where you can try a Chest roll with four made-up players: click Roll, answer your own Need / Greed / Pass popup, and have each player click Need, Greed or Pass, type `/roll`, or do nothing. Each player's **Addon** box sets whether they act as if they have the addon. Nothing is sent to your group and the real weights don't change. Changes take effect right away and are saved per character. Each roll uses the settings of the player who starts it.
 
 ## Controls
 
 | Action | Effect |
 |---|---|
-| Left-click minimap button | Roll for the group |
-| Right-click minimap button | Show the last results again |
+| Ctrl+Shift+Left-click an item | Item roll for that item (change the click in the options) |
+| Key binding "Roll for hovered item" | Item roll for the item you're hovering (set it in Esc > Key Bindings > AddOns > Weighted Roll) |
+| Left-click minimap button | Chest roll |
+| Right-click minimap button | Open the "Rolling on..." box: type what it's for, press Enter |
+| Ctrl-click minimap button | Show the last results again |
 | Shift-click minimap button | Open the options |
 | Drag minimap button | Move it around the minimap |
-| `/wr` or `/wr roll` | Roll for the group |
+| **Undo last roll** (results popup) | Take back the last roll you started |
+| `/wr` or `/wr roll` | Chest roll |
+| `/wr on <text>` | "Rolling on <text>" roll (no text opens the box) |
 | `/wr show` | Show the last results again |
 | `/wr options` | Open the options panel |
 | `/wr changelog` | Show what changed in each version |
@@ -68,7 +81,7 @@ Open the options panel from **Esc > Options > AddOns > Weighted Roll**, by shift
 | `/wr reset` | Reset all weights for the whole group |
 | `/wr step <n>` | Penalty added per win (default 10) |
 | `/wr cap <n>` | Largest possible penalty (default 90) |
-| `/wr timeout <sec>` | Seconds players get to click Greed or Pass (default 30) |
+| `/wr timeout <sec>` | Seconds players get to click Need, Greed or Pass (default 30) |
 | `/wr wait <sec>` | Seconds to wait when someone has to type `/roll`, if longer than the above (default 20) |
 | `/wr fade <sec>` | Seconds the results popup stays up before fading, `0` = until closed (default 10) |
 | `/wr minimap` | Show/hide the minimap button |

@@ -32,7 +32,7 @@ local function TitleWithVersion()
 end
 
 local PREFIX = "WRoll"          -- addon message prefix (max 16 chars)
-local PROTO = "4"               -- protocol version, bumped on breaking changes
+local PROTO = "5"               -- protocol version, bumped on breaking changes
 local ROLL_MAX = 100            -- everyone does a plain /roll (1-100)
 local PENDING_TTL = 30          -- seconds a client waits for its own roll to show in chat
 local EARLY_ROLL_SECONDS = 20   -- a /roll made this long before Roll is clicked still counts
@@ -48,6 +48,8 @@ local DEFAULTS = {
     fade = 10,        -- seconds the results popup stays up before fading (0 = never)
     minimapAngle = 225,
     hideMinimap = false,
+    clickMods = "CTRL-SHIFT",     -- item roll hotkey: modifiers held ("NONE" turns it off)...
+    clickButton = "LeftButton",   -- ...and the mouse button clicked on the item
 }
 
 local DB                         -- WeightedRollDB, set on ADDON_LOADED
@@ -59,6 +61,7 @@ WR.hasAddon = {}                 -- group members whose addon told us it speaks 
 WR.protoWarned = {}              -- senders already warned about a version mismatch
 WR.rollLog = {}                  -- recent plain /rolls outside any round: { name, roll, time }
 WR.roundUntil = 0                -- server time until which someone else's round may still be running
+WR.subjects = {}                 -- request id -> subject from SUB, until its REQ arrives
 
 ---------------------------------------------------------------------------
 -- API compatibility (retail + every classic flavor)
@@ -157,6 +160,25 @@ local function PenaltyFor(name, wins)
     return math.min(((wins or DB.wins)[name] or 0) * DB.step, DB.cap)
 end
 
+-- What a roll is for: { kind = "item", value = <item link> },
+-- { kind = "chest" } or { kind = "text", value = <what the starter typed> }.
+local SUBJECT_KINDS = { item = true, chest = true, text = true }
+
+-- "<link>", "the Chest" or the typed text, as in "Bob wins the Chest"; nil without a subject.
+local function SubjectLabel(subject)
+    if not subject then return nil end
+    if subject.kind == "chest" then return "the Chest" end
+    return subject.value
+end
+
+-- "Rolling for <link>", "Rolling for Chest" or "Rolling on <text>".
+local function SubjectTitle(subject)
+    if not subject then return nil end
+    if subject.kind == "item" then return "Rolling for " .. (subject.value or "?") end
+    if subject.kind == "chest" then return "Rolling for Chest" end
+    return "Rolling on " .. (subject.value or "?")
+end
+
 ---------------------------------------------------------------------------
 -- Chat filters
 ---------------------------------------------------------------------------
@@ -168,6 +190,7 @@ local WIN_ICON = "{rt1}"
 local WIN_PATTERN = "^{rt1} %[Weighted Roll%] (.+) {rt1}$"
 local WIN_TAG = "|cff33ff99[Weighted Roll]|r"
 local WIN_COLOR = "|cffffd100"
+local WINNER_TEXT_MAX = 255 - #(WIN_ICON .. " [Weighted Roll] " .. " " .. WIN_ICON)
 
 local function WinnerFilter(_, _, msg, ...)
     if type(msg) ~= "string" or IsSecret(msg) then return end
@@ -290,17 +313,20 @@ end
 -- Initiator: start a roll, collect results, pick a winner
 ---------------------------------------------------------------------------
 
-function WR:StartRoll()
+-- `subject` says what the roll is for; nil means a Chest roll.
+function WR:StartRoll(subject)
     if self.session then
         Print("A roll is already in progress.")
         return
     end
+    subject = subject or { kind = "chest" }
+    self:ClearUndo()
     if not IsInGroup() then
         Print("Not in a group: rolling just for you.")
-        self:StartRound({ [Me()] = true }, {})
+        self:StartRound({ [Me()] = true }, {}, nil, subject)
         return
     end
-    if self:StartRound(GetRoster(), {}) then Print("Rolling for the group...") end
+    if self:StartRound(GetRoster(), {}, nil, subject) then Print("Rolling for the group...") end
 end
 
 -- Group members in `roster` whose addon we haven't heard from.
@@ -317,12 +343,18 @@ end
 -- One round of rolling. The first round is the whole group; a tie-break round
 -- is only the players tied for the highest score. `rounds` holds the finished
 -- earlier rounds so the final results can show all of them.
-function WR:StartRound(roster, rounds)
+-- `kinds` (tie-breaks only) keeps each tied player's Need or Greed from the
+-- first round. `subject` is what the roll is for.
+function WR:StartRound(roster, rounds, kinds, subject)
     local id = string.format("%d%03d", GetServerTime(), math.random(0, 999))
     -- Anyone who did a plain /roll in the last few seconds keeps it (first round only).
     local early = (#rounds == 0) and self:TakeEarlyRolls(roster) or {}
     wipe(self.rollLog)
-    self.session = { id = id, roster = roster, results = early, passed = {}, rounds = rounds, warned = {} }
+    -- `keep`: early rollers with the addon who still have to say Need, Greed
+    -- or Pass for the roll they kept. The round waits for them.
+    self.session = { id = id, roster = roster, results = early, passed = {}, rounds = rounds, warned = {},
+                     kinds = kinds, subject = subject, keep = {} }
+    if #rounds == 0 and subject then self:Say("[Weighted Roll] " .. SubjectTitle(subject)) end
 
     local earlyNames = {}
     for name in pairs(early) do earlyNames[#earlyNames + 1] = name end
@@ -355,21 +387,32 @@ function WR:StartRound(roster, rounds)
         -- (Older versions ignore the field and roll anyway, which is harmless.)
         -- The field after it is how long the Greed / Pass popup stays up; a bit
         -- shorter than the round, so a late click still reaches us in time.
+        -- Skip entries are "Name=87": early rollers with the addon get the
+        -- popup to say Need, Greed or Pass for that kept roll.
         local skip = ""
         for _, name in ipairs(earlyNames) do
-            local piece = (skip == "" and "" or ",") .. name
+            local piece = (skip == "" and "" or ",") .. name .. "=" .. early[name].roll
             if #only + #skip + #piece > 196 then break end
             skip = skip .. piece
         end
+        -- The subject goes in its own message just before REQ, since an item
+        -- link doesn't fit next to the name lists.
         local sent = SendWeights("PEN", id, (GetRoster()))
+            and (#rounds > 0 or not subject
+                or Send("SUB\t" .. id .. "\t" .. subject.kind .. "\t" .. (subject.value or "")))
             and Send("REQ\t" .. id .. "\t" .. ROLL_MAX .. "\t" .. PROTO .. "\t" .. only .. "\t" .. skip
                 .. "\t" .. self:PopupSeconds())
         if sent then
             for _, name in ipairs(self:WithoutAddon(roster)) do
                 if not early[name] then manual[#manual + 1] = name end
             end
+            for _, name in ipairs(earlyNames) do
+                if name == Me() or self.hasAddon[name] then self.session.keep[name] = true end
+            end
         else
-            -- Fall back to reading everyone's /roll from chat.
+            -- Fall back to reading everyone's /roll from chat. No REQ went
+            -- out, so no RES will come to say Need or Greed: don't wait for one.
+            self.session.noRes = true
             Print("|cffff8000Couldn't reach the other addons. Everyone will need to /roll.|r")
             for name in pairs(roster) do
                 if name ~= Me() and not early[name] then manual[#manual + 1] = name end
@@ -385,8 +428,8 @@ function WR:StartRound(roster, rounds)
         end
     end
 
-    -- Everyone already rolled: no need to wait.
-    local waiting = false
+    -- Everyone already rolled (and nobody has to confirm a kept roll): no need to wait.
+    local waiting = next(self.session.keep) ~= nil
     for name in pairs(roster) do
         if not early[name] then waiting = true end
     end
@@ -414,7 +457,7 @@ function WR:TakeEarlyRolls(roster)
     for _, e in ipairs(self.rollLog) do -- oldest first
         if roster[e.name] and not early[e.name] and now - e.time <= EARLY_ROLL_SECONDS then
             local penalty = PenaltyFor(e.name)
-            early[e.name] = { roll = e.roll, penalty = penalty, score = e.roll - penalty }
+            early[e.name] = { roll = e.roll, penalty = penalty, score = e.roll - penalty, kind = "G" }
         end
     end
     return early
@@ -435,27 +478,58 @@ end
 
 -- Only a player's first roll in a round counts, and none after they passed.
 -- Ends the round early once everyone has rolled or passed.
-function WR:RecordResult(id, name, roll)
+-- `kind` is "N" (Need) or "G" (Greed, the default). In a tie-break the kind
+-- each player had in the first round is kept. `provisional` marks a roll read
+-- from chat for an addon user whose RES (which says Need or Greed) hasn't
+-- arrived yet; the round waits for it, and it stays Greed if it never comes.
+function WR:RecordResult(id, name, roll, kind, provisional)
     local s = self.session
     if not s or s.id ~= id or not roll or not s.roster[name] or s.results[name] or s.passed[name] then return end
+    if s.kinds then kind, provisional = s.kinds[name], nil end
     local penalty = PenaltyFor(name)
-    s.results[name] = { roll = roll, penalty = penalty, score = roll - penalty }
+    s.results[name] = { roll = roll, penalty = penalty, score = roll - penalty, kind = kind or "G",
+                        provisional = provisional or nil }
+    self:CheckDone(id)
+end
+
+-- Sets how an already recorded roll counts (Need or Greed).
+function WR:SetKind(id, name, kind)
+    local s = self.session
+    local r = s and s.id == id and s.results[name]
+    if not r then return end
+    if not s.kinds and (kind == "N" or kind == "G") then r.kind = kind end
+    r.provisional = nil
     self:CheckDone(id)
 end
 
 -- `name` clicked Pass (or let the popup run out) and sits this round out.
+-- Passing on a kept early roll withdraws it.
 function WR:RecordPass(id, name)
     local s = self.session
-    if not s or s.id ~= id or not s.roster[name] or s.results[name] or s.passed[name] then return end
+    if not s or s.id ~= id or not s.roster[name] or s.passed[name] then return end
+    if s.results[name] then
+        if not s.keep[name] then return end
+        s.results[name], s.keep[name] = nil, nil
+    end
     s.passed[name] = true
     self:CheckDone(id)
+end
+
+-- An early roller says Need or Greed for the roll they kept.
+function WR:ConfirmKept(id, name, kind)
+    local s = self.session
+    if not s or s.id ~= id or not s.keep[name] then return end
+    s.keep[name] = nil
+    self:SetKind(id, name, kind)
 end
 
 function WR:CheckDone(id)
     local s = self.session
     if not s or s.id ~= id then return end
+    if s.keep and next(s.keep) then return end
     for n in pairs(s.roster) do
-        if not s.results[n] and not s.passed[n] then return end
+        local r = s.results[n]
+        if (not r and not s.passed[n]) or (r and r.provisional) then return end
     end
     self:Finish(id)
 end
@@ -486,9 +560,11 @@ end
 local function BuildRound(s)
     local list = {}
     for name, r in pairs(s.results) do
-        list[#list + 1] = { name = name, roll = r.roll, penalty = r.penalty, score = r.score }
+        list[#list + 1] = { name = name, roll = r.roll, penalty = r.penalty, score = r.score, kind = r.kind or "G" }
     end
+    -- Need rolls rank above every Greed roll, so list[1] is always the winner.
     table.sort(list, function(a, b)
+        if a.kind ~= b.kind then return a.kind == "N" end
         if a.score ~= b.score then return a.score > b.score end
         if a.roll ~= b.roll then return a.roll > b.roll end
         return a.name < b.name
@@ -504,7 +580,8 @@ local function BuildRound(s)
     end
     table.sort(missing)
     table.sort(passed)
-    return { list = list, missing = missing, passed = passed }
+    local need = list[1] ~= nil and list[1].kind == "N"
+    return { list = list, missing = missing, passed = passed, need = need }
 end
 
 function WR:Finish(id)
@@ -519,12 +596,13 @@ function WR:Finish(id)
     rounds[#rounds + 1] = round
 
     -- Tie for the highest score: automatically re-roll just those players.
-    -- (Ties lower down don't matter.)
-    if list[2] and list[2].score == list[1].score then
-        local tied, names = {}, {}
+    -- (Ties lower down don't matter, and Greed rolls can't tie a Need roll.)
+    if list[2] and list[2].kind == list[1].kind and list[2].score == list[1].score then
+        local tied, names, kinds = {}, {}, {}
         for _, r in ipairs(list) do
-            if r.score == list[1].score then
+            if r.kind == list[1].kind and r.score == list[1].score then
                 tied[r.name] = true
+                kinds[r.name] = r.kind
                 names[#names + 1] = Short(r.name)
             end
         end
@@ -532,7 +610,7 @@ function WR:Finish(id)
         if #rounds <= MAX_TIEBREAKS then
             self:Say(string.format("[Weighted Roll] %s tied with %d. Re-rolling them...",
                 table.concat(names, " and "), list[1].score))
-            if self:StartRound(tied, rounds) then return end
+            if self:StartRound(tied, rounds, kinds, s.subject) then return end
         end
     end
 
@@ -542,18 +620,57 @@ function WR:Finish(id)
 
     local winner = list[1]
     if rounds[#rounds].tied then winner = nil end -- too many ties in a row, or the re-roll failed to send
-    local leveled = 0
+    local leveled, undo = 0, nil
     if winner then
         DB.wins[winner.name] = (DB.wins[winner.name] or 0) + 1
         local roster = IsInGroup() and GetRoster() or { [Me()] = true }
         leveled = self:Normalize(roster)
         -- Push the new weights to everyone so any member can start the next roll.
         if IsInGroup() then SendWeights("STA", id, roster) end
+        -- What Undo has to reverse: the win, and the shared level if one came off.
+        local names = {}
+        for name in pairs(roster) do names[#names + 1] = name end
+        undo = { winner = winner.name, leveled = leveled, roster = names }
     end
 
-    self.last = { rounds = rounds, winner = winner, leveled = leveled }
+    self.last = { rounds = rounds, winner = winner, leveled = leveled, subject = s.subject, undo = undo }
     self:Announce()
     self:ShowResults()
+end
+
+-- Undo the last roll this client started: gives back the shared level if one
+-- came off (to members still in the group), then takes the win away. Undoing
+-- the change instead of restoring old weights keeps anything that happened
+-- since, like a loot win. Only the latest roll in the group, and only once.
+function WR:UndoLast()
+    local last = self.last
+    local undo = last and last.undo
+    if not undo then return end
+    local roster = IsInGroup() and GetRoster() or { [Me()] = true }
+    if undo.leveled > 0 then
+        for _, name in ipairs(undo.roster) do
+            if roster[name] then DB.wins[name] = (DB.wins[name] or 0) + undo.leveled end
+        end
+    end
+    if roster[undo.winner] then
+        local w = (DB.wins[undo.winner] or 0) - 1
+        DB.wins[undo.winner] = (w > 0) and w or nil
+    end
+    last.undo, last.undone = nil, true
+    if IsInGroup() then
+        SendWeights("STA", string.format("%d%03d", GetServerTime(), math.random(0, 999)), roster)
+    end
+    self:Say(string.format("[Weighted Roll] %s undid the last roll (%s, won by %s).", Short(Me()),
+        SubjectLabel(last.subject) or "the roll", Short(undo.winner)))
+    self:RefreshResults()
+end
+
+-- A newer roll started (ours or someone else's): the last one can't be undone anymore.
+function WR:ClearUndo()
+    if self.last and self.last.undo then
+        self.last.undo = nil
+        self:RefreshResults()
+    end
 end
 
 function WR:ResetWeights(silent)
@@ -608,7 +725,8 @@ end
 -- "Bob [67 (87-20)]", or just "Bob [87]" with no penalty; for group chat.
 local function ChatRollText(r)
     local pt = PenaltyText(r.penalty)
-    return Short(r.name) .. " [" .. r.score .. (pt and (" (" .. r.roll .. pt .. ")") or "") .. "]"
+    return Short(r.name) .. " [" .. r.score .. (pt and (" (" .. r.roll .. pt .. ")") or "")
+        .. (r.kind == "N" and " Need" or "") .. "]"
 end
 
 function WR:Announce(last)
@@ -618,9 +736,21 @@ function WR:Announce(last)
 
     if w then
         local pt = PenaltyText(w.penalty)
-        self:SayWinner(string.format("%s wins%s with %d%s!", Short(w.name),
-            #rounds > 1 and " the tie-break" or "", w.score,
-            pt and string.format(" (rolled %d, %s)", w.roll, pt) or ""))
+        local function winnerText(label)
+            return string.format("%s wins%s%s (%s) with %d%s!", Short(w.name),
+                #rounds > 1 and " the tie-break" or "",
+                label and ((#rounds > 1 and " for " or " ") .. label) or "",
+                w.kind == "N" and "Need" or "Greed", w.score,
+                pt and string.format(" (rolled %d, %s)", w.roll, pt) or "")
+        end
+        local label = SubjectLabel(last.subject)
+        local text = winnerText(label)
+        -- Chat lines stop at 255 bytes and a cut item link is rejected, so a
+        -- long link becomes the plain "[Item Name]".
+        if #text > WINNER_TEXT_MAX and last.subject and last.subject.kind == "item" and label then
+            text = winnerText("[" .. (label:match("|h%[(.-)%]|h") or "item") .. "]")
+        end
+        self:SayWinner(text)
     elseif #rounds[1].list == 0 then
         local first = rounds[1]
         if #first.missing == 0 and #(first.passed or {}) > 0 then
@@ -663,8 +793,9 @@ local function ListHas(list, name)
     return false
 end
 
-function WR:DoRoll(id, initiator)
-    self.pending = { id = id, initiator = initiator, expires = GetTime() + PENDING_TTL }
+-- `kind`: "N" for Need, "G" for Greed (the default).
+function WR:DoRoll(id, initiator, kind)
+    self.pending = { id = id, initiator = initiator, kind = kind or "G", expires = GetTime() + PENDING_TTL }
     RandomRoll(1, ROLL_MAX)
 end
 
@@ -769,6 +900,49 @@ local function LootRollButton(parent, kind, file)
     return b
 end
 
+local DICE_ICON = "Interface\\Icons\\INV_Misc_Dice_01"
+local CHEST_ICON = "Interface\\Icons\\INV_Box_02"
+local GetItemInfoCompat = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+
+-- Title, icon and second line for the popup's subject. An item the client
+-- hasn't seen yet shows its bracket text until its info arrives.
+function WR:FillPopupSubject(f, fromLoad)
+    local subject = f.subject
+    local title, icon, color = "Weighted Roll", DICE_ICON, nil
+    if subject and subject.kind == "item" and subject.value then
+        local link = subject.value
+        local name, _, quality, _, _, _, _, _, _, tex = GetItemInfoCompat(link)
+        if name then
+            color = ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[quality]
+            title = color and (color.hex .. name .. "|r") or name
+            icon = tex or DICE_ICON
+        else
+            title = link:match("|h%[(.-)%]|h") or link
+            if not fromLoad and Item and Item.CreateFromItemLink then
+                Item:CreateFromItemLink(link):ContinueOnItemLoad(function()
+                    if f.subject == subject then WR:FillPopupSubject(f, true) end
+                end)
+            end
+        end
+    elseif subject and subject.kind == "chest" then
+        title, icon = "Rolling for Chest", CHEST_ICON
+    elseif subject and subject.kind == "text" then
+        title = "Rolling on " .. (subject.value or "?")
+    end
+    f.title:SetText(title)
+    f.icon:SetTexture(icon)
+    if f.iconBorder then
+        if color then f.iconBorder:SetVertexColor(color.r, color.g, color.b) else f.iconBorder:SetVertexColor(1, 1, 1) end
+    end
+    if f.sim then
+        f.from:SetText("Simulated roll")
+    elseif f.kept then
+        f.from:SetText("Your roll: " .. (type(f.kept) == "number" and f.kept or "?") .. " (kept)")
+    else
+        f.from:SetText("from " .. Short(f.initiator))
+    end
+end
+
 function WR:CreateGreedPopup()
     local f = CreateFrame("Frame", "WeightedRollGreedFrame", UIParent)
     f:SetSize(277, 67)
@@ -804,12 +978,21 @@ function WR:CreateGreedPopup()
     border:SetSize(286, 76)
     border:SetPoint("CENTER")
 
+    -- What it's for on top ("Rolling for Chest", the item name), who started
+    -- it underneath ("from Alice", or "Your roll: 87 (kept)").
     local title = f:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    title:SetSize(125, 30)
-    title:SetPoint("TOPLEFT", bg, "TOPLEFT", 60, -15)
+    title:SetSize(125, 16)
+    title:SetPoint("TOPLEFT", bg, "TOPLEFT", 60, -14)
     title:SetJustifyH("LEFT")
-    title:SetJustifyV("MIDDLE")
+    title:SetWordWrap(false)
     f.title = title
+
+    local from = f:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    from:SetSize(125, 12)
+    from:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -1)
+    from:SetJustifyH("LEFT")
+    from:SetWordWrap(false)
+    f.from = from
 
     local iconFrame = CreateFrame("Button", nil, f)
     iconFrame:SetSize(34, 34)
@@ -817,15 +1000,30 @@ function WR:CreateGreedPopup()
     local icon = iconFrame:CreateTexture(nil, "ARTWORK")
     icon:SetSize(34, 34)
     icon:SetPoint("TOPLEFT")
-    icon:SetTexture("Interface\\Icons\\INV_Misc_Dice_01")
-    if HasAtlas("loottoast-itemborder-green") then
+    icon:SetTexture(DICE_ICON)
+    f.icon = icon
+    if HasAtlas("loottoast-itemborder-gold") then
+        -- Tinted to the item's quality color for item rolls.
         local iconBorder = iconFrame:CreateTexture(nil, "OVERLAY")
-        iconBorder:SetAtlas("loottoast-itemborder-green")
+        iconBorder:SetAtlas("loottoast-itemborder-gold")
+        iconBorder:SetDesaturated(true)
         iconBorder:SetSize(42, 42)
         iconBorder:SetPoint("CENTER", 0, -2)
+        f.iconBorder = iconBorder
     end
-    AddTooltip(iconFrame, "Weighted Roll", "Greed rolls 1-" .. ROLL_MAX
-        .. "; past wins lower your score. Pass sits it out.")
+    iconFrame:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        local subject = f.subject
+        if subject and subject.kind == "item" and subject.value then
+            GameTooltip:SetHyperlink(subject.value)
+        else
+            GameTooltip:SetText("Weighted Roll")
+            GameTooltip:AddLine("Need and Greed roll 1-" .. ROLL_MAX .. "; Need rolls beat Greed rolls, "
+                .. "and past wins lower your score. Pass sits it out.", 1, 1, 1, true)
+        end
+        GameTooltip:Show()
+    end)
+    iconFrame:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
     local bar = CreateFrame("StatusBar", nil, f)
     bar:SetSize(190, 8)
@@ -841,25 +1039,26 @@ function WR:CreateGreedPopup()
     buttons:SetPoint("LEFT", title, "RIGHT", 3, 0)
     buttons:SetPoint("TOP", f, "TOP")
     buttons:SetPoint("BOTTOMRIGHT", bg, "BOTTOMRIGHT")
-    -- Need's spot stays empty.
-    local need = CreateFrame("Frame", nil, buttons)
-    need:SetSize(32, 32)
+    local need = LootRollButton(buttons, "need", "Dice")
     need:SetPoint("TOPLEFT", buttons, "TOPLEFT", 14, -7)
+    AddTooltip(need, "Need", "Roll for it as Need. Need rolls beat Greed rolls.")
+    need:SetScript("OnClick", function() WR:AnswerPopup("N") end)
 
     local greed = LootRollButton(buttons, "greed", "Coin")
     greed:SetPoint("TOP", need, "BOTTOM", 0, 5)
-    AddTooltip(greed, "Greed", "Roll for it (/roll 1-" .. ROLL_MAX .. ").")
-    greed:SetScript("OnClick", function() WR:AnswerPopup(true) end)
+    AddTooltip(greed, "Greed", "Roll for it as Greed.")
+    greed:SetScript("OnClick", function() WR:AnswerPopup("G") end)
 
     local pass = LootRollButton(buttons, "pass", "Pass")
     pass:SetPoint("LEFT", greed, "RIGHT", 6, 2)
-    AddTooltip(pass, "Pass", "Sit this roll out. Not answering in time counts as passing too.")
-    pass:SetScript("OnClick", function() WR:AnswerPopup(false) end)
+    AddTooltip(pass, "Pass", "Sit this roll out. Not answering in time counts as passing too, "
+        .. "except for a roll you already made, which then counts as Greed.")
+    pass:SetScript("OnClick", function() WR:AnswerPopup(nil) end)
 
     f:SetScript("OnUpdate", function(self)
         local left = self.expires - GetTime()
         if left <= 0 then
-            WR:AnswerPopup(false, true)
+            WR:AnswerPopup(nil, true)
         else
             self.bar:SetValue(left)
         end
@@ -872,11 +1071,12 @@ end
 -- Opens the popup for request `id` from `initiator`, replacing any open one
 -- (only one round runs at a time, so an open one is already over).
 -- `sim` marks a popup opened by the simulator; its answer stays in the simulator.
-function WR:ShowGreedPopup(id, initiator, seconds, sim)
+function WR:ShowGreedPopup(id, initiator, seconds, sim, subject, keptRoll)
     local f = self.greedPopup or self:CreateGreedPopup()
     f.id, f.initiator, f.sim = id, initiator, sim
+    f.subject, f.kept = subject, keptRoll
     f.expires = GetTime() + seconds
-    f.title:SetText(sim and "Simulated roll" or ("Weighted Roll from " .. Short(initiator)))
+    self:FillPopupSubject(f)
     f.bar:SetMinMaxValues(0, seconds)
     f.bar:SetValue(seconds)
     -- Above the simulator window when it's the simulator's.
@@ -886,16 +1086,22 @@ function WR:ShowGreedPopup(id, initiator, seconds, sim)
     f.bar:SetFrameLevel(math.max(f:GetFrameLevel() - 1, 0)) -- under the border, as in the game's frame
 end
 
--- Greed rolls; Pass tells the clicker (or records it, if we're the clicker).
-function WR:AnswerPopup(greed, timedOut)
+-- `choice`: "N" (Need) or "G" (Greed) rolls; nil is Pass, which tells the
+-- clicker (or records it, if we're the clicker). For a roll we kept from
+-- just before the click, Need or Greed only says how it counts, Pass
+-- withdraws it, and running out of time keeps it as Greed.
+function WR:AnswerPopup(choice, timedOut)
     local f = self.greedPopup
     if not f or not f:IsShown() then return end
     f:Hide()
-    local id, initiator = f.id, f.initiator
+    local id, initiator, kept = f.id, f.initiator, f.kept
     if f.sim then
-        self:SimAnswerMine(id, greed, timedOut)
-    elseif greed then
-        self:DoRoll(id, initiator)
+        self:SimAnswerMine(id, choice, timedOut, kept)
+    elseif kept and (choice or timedOut) then
+        choice = choice or "G"
+        if initiator == Me() then self:ConfirmKept(id, Me(), choice) else Send("KND\t" .. id .. "\t" .. choice) end
+    elseif choice and not kept then
+        self:DoRoll(id, initiator, choice)
     elseif initiator == Me() then
         self:RecordPass(id, Me())
     else
@@ -914,7 +1120,7 @@ function WR:OnAddonMessage(prefix, msg, channel, sender)
     if channel ~= "PARTY" and channel ~= "RAID" and channel ~= "INSTANCE_CHAT" then return end
     sender = FullName(sender)
     if not GetRoster()[sender] then return end -- only listen to our own group
-    local cmd, a, b, c, d = strsplit("\t", msg)
+    local cmd, a, b, c, d, e = strsplit("\t", msg)
     -- Only a member whose addon proved it's on our version gets the popup
     -- instead of being asked to /roll. Older versions would drop our requests.
     if cmd == "PAS" then self.hasAddon[sender] = true end
@@ -941,11 +1147,14 @@ function WR:OnAddonMessage(prefix, msg, channel, sender)
         self.hasAddon[sender] = true
         local pens = self.incoming[a] or {}
         self.incoming[a] = nil
+        local subject = self.subjects[a]
+        self.subjects[a] = nil
         -- Someone else's round: rolls from now until it ends belong to it, and
         -- rolls from before it can't be used by a later click.
         if sender ~= Me() then
             self.roundUntil = GetServerTime() + ROUND_GUARD
             wipe(self.rollLog)
+            self:ClearUndo()
         end
         if self.answered[a] then return end
         self.answered[a] = true
@@ -956,12 +1165,24 @@ function WR:OnAddonMessage(prefix, msg, channel, sender)
         -- The last field lists players who already rolled just before the click.
         local only, skip, seconds = select(5, strsplit("\t", msg))
         if only and only ~= "" and not ListHas(only, Me()) then return end
-        if skip and ListHas(skip, Me()) then return end
-        if only and only ~= "" then
-            self:DoRoll(a, sender) -- tie-break: they already chose Greed
-        else
-            self:ShowGreedPopup(a, sender, tonumber(seconds) or 28)
+        -- Skip entries are "Name=87": we rolled just before the click, so the
+        -- popup asks how that kept roll counts instead of rolling again.
+        local kept
+        for entry in (skip or ""):gmatch("[^,]+") do
+            local n, r = entry:match("^(.-)=(%d+)$")
+            if (n or entry) == Me() then kept = tonumber(r) or true end
         end
+        if only and only ~= "" then
+            self:DoRoll(a, sender) -- tie-break: they already chose; the clicker keeps their kind
+        else
+            self:ShowGreedPopup(a, sender, tonumber(seconds) or 28, nil, subject, kept)
+        end
+
+    elseif cmd == "SUB" and a and SUBJECT_KINDS[b] then
+        self.subjects[a] = { kind = b, value = (c and c ~= "") and c or nil }
+
+    elseif cmd == "KND" and a then
+        self:ConfirmKept(a, sender, b)
 
     elseif cmd == "HEY" and a and sender ~= Me() then
         -- Someone just joined. Older versions send no PROTO here.
@@ -992,7 +1213,15 @@ function WR:OnAddonMessage(prefix, msg, channel, sender)
 
     elseif cmd == "RES" and a then
         if tonumber(c) == 1 and tonumber(d) == ROLL_MAX then
-            self:RecordResult(a, sender, tonumber(b))
+            -- Usually the /roll already showed in chat; then this only says
+            -- whether it was Need or Greed.
+            local s = self.session
+            local r = s and s.id == a and s.results[sender]
+            if r then
+                if r.roll == tonumber(b) then self:SetKind(a, sender, e) end
+            else
+                self:RecordResult(a, sender, tonumber(b), (e == "N") and "N" or "G")
+            end
         end
 
     elseif cmd == "PAS" and a then
@@ -1018,10 +1247,17 @@ function WR:OnSystemMessage(msg)
     roll, lo, hi = tonumber(roll), tonumber(lo), tonumber(hi)
 
     -- We started this roll: count any group member's /roll, addon or not.
+    -- Our own roll counts as the button we pressed. Another addon user's
+    -- counts as Greed until their RES says which button they pressed.
     local s = self.session
     if s and s.roster[name] and not s.results[name] then
         if lo == 1 and hi == ROLL_MAX then
-            self:RecordResult(s.id, name, roll)
+            local p = self.pending
+            if name == Me() then
+                self:RecordResult(s.id, name, roll, (p and p.id == s.id) and p.kind or nil)
+            else
+                self:RecordResult(s.id, name, roll, nil, (self.hasAddon[name] and not s.noRes) or nil)
+            end
         elseif not s.warned[name] then
             s.warned[name] = true
             self:Say(string.format("[Weighted Roll] %s, that roll doesn't count. Use a plain /roll (1-%d).",
@@ -1042,7 +1278,17 @@ function WR:OnSystemMessage(msg)
     if p and name == Me() and lo == 1 and hi == ROLL_MAX then
         self.pending = nil
         if p.initiator ~= Me() then
-            Send("RES\t" .. p.id .. "\t" .. roll .. "\t" .. lo .. "\t" .. hi)
+            Send("RES\t" .. p.id .. "\t" .. roll .. "\t" .. lo .. "\t" .. hi .. "\t" .. (p.kind or "G"))
+        end
+    elseif name == Me() and lo == 1 and hi == ROLL_MAX then
+        -- We typed /roll instead of clicking: that answers an open popup as
+        -- Greed (a kept-roll popup still waits for its own answer).
+        local f = self.greedPopup
+        if f and f:IsShown() and not f.sim and not f.kept then
+            f:Hide()
+            if f.initiator ~= Me() then
+                Send("RES\t" .. f.id .. "\t" .. roll .. "\t" .. lo .. "\t" .. hi .. "\tG")
+            end
         end
     end
 end
@@ -1164,7 +1410,7 @@ end
 
 function WR:CreateResultsFrame()
     local f = CreateFrame("Frame", "WeightedRollFrame", UIParent, BACKDROP_TEMPLATE)
-    f:SetSize(300, 368)
+    f:SetSize(320, 368)
     f:SetFrameStrata("DIALOG")
     f:SetMovable(true)
     f:EnableMouse(true)
@@ -1183,18 +1429,24 @@ function WR:CreateResultsFrame()
     scroll:SetPoint("TOPLEFT", 14, -40)
     scroll:SetPoint("BOTTOMRIGHT", -32, 42)
 
-    local reset = CreateButton(f, "Reset everyone's weights", 190, function()
+    local reset = CreateButton(f, "Reset everyone's weights", 170, function()
         StaticPopup_Show("WEIGHTEDROLL_RESET")
     end)
-    reset:SetPoint("BOTTOM", 0, 12)
+    reset:SetPoint("BOTTOMLEFT", 14, 12)
+    local undo = CreateButton(f, "Undo last roll", 120, function()
+        local u = WR.last and WR.last.undo
+        if u then StaticPopup_Show("WEIGHTEDROLL_UNDO", Short(u.winner)) end
+    end)
+    undo:SetPoint("LEFT", reset, "RIGHT", 6, 0)
+    f.undoButton = undo
 
     local child = CreateFrame("Frame", nil, scroll)
-    child:SetSize(240, 10)
+    child:SetSize(260, 10)
     scroll:SetScrollChild(child)
 
     local text = child:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     text:SetPoint("TOPLEFT")
-    text:SetWidth(240)
+    text:SetWidth(260)
     text:SetJustifyH("LEFT")
     text:SetJustifyV("TOP")
     f.text, f.child = text, child
@@ -1303,8 +1555,10 @@ end
 -- The results window's lines for a finished roll (`last`), passed one by one to `add`.
 local function AddRoundLines(add, last)
     local rounds = last.rounds
+    local title = SubjectTitle(last.subject)
+    if title then add("|cffffd100" .. title .. "|r") end
     if last.winner then
-        add("|cffffd100Winner: " .. Short(last.winner.name) .. "|r")
+        add("|cffffd100Winner: " .. Short(last.winner.name) .. "|r" .. (last.undone and "  |cff888888(undone)|r" or ""))
     elseif #rounds[1].list == 0 then
         local first = rounds[1]
         if #first.missing == 0 and #(first.passed or {}) > 0 then
@@ -1321,8 +1575,9 @@ local function AddRoundLines(add, last)
         for rank, r in ipairs(round.list) do
             local color = (last.winner and i == #rounds and r.name == last.winner.name) and "|cff00ff00" or "|cffffffff"
             local pt = PenaltyText(r.penalty)
-            add(string.format("%d. %s%s|r  %d%s", rank, color, Short(r.name), r.score,
-                pt and string.format("  |cff888888(rolled %d)|r  |cffff6060%s|r", r.roll, pt) or ""))
+            local tag = (r.kind == "N") and "  |cff40c0ffNeed|r" or (round.need and "  |cff888888Greed|r" or "")
+            add(string.format("%d. %s%s|r  %d%s%s", rank, color, Short(r.name), r.score,
+                pt and string.format("  |cff888888(rolled %d)|r  |cffff6060%s|r", r.roll, pt) or "", tag))
         end
         for _, name in ipairs(round.missing) do
             add("|cff888888" .. Short(name) .. "  no roll|r")
@@ -1366,6 +1621,7 @@ end
 function WR:RefreshResults()
     local f = self.frame
     if not f or not f:IsShown() then return end
+    f.undoButton:SetEnabled(self.last ~= nil and self.last.undo ~= nil)
     local lines = {}
     local function add(s) lines[#lines + 1] = s end
 
@@ -1388,6 +1644,74 @@ function WR:RefreshResults()
 
     f.text:SetText(table.concat(lines, "\n"))
     f.child:SetHeight(f.text:GetStringHeight() + 4)
+end
+
+---------------------------------------------------------------------------
+-- "Rolling on..." box: type what the roll is for, Enter starts it.
+---------------------------------------------------------------------------
+
+local ROLL_TEXT_MAX = 60
+
+-- Trimmed, at most ROLL_TEXT_MAX characters, with no "|" (chat would reject
+-- it as an escape code) or tab (it separates addon message fields).
+-- nil when nothing is left.
+local function CleanRollText(text)
+    text = tostring(text or ""):gsub("|", "/"):gsub("[\t\r\n]", " ")
+    text = text:match("^%s*(.-)%s*$")
+    -- Count characters, not bytes, so a letter like "é" is never cut in half.
+    local chars = {}
+    for ch in text:gmatch("[%z\1-\127\192-\255][\128-\191]*") do
+        if #chars == ROLL_TEXT_MAX then break end
+        chars[#chars + 1] = ch
+    end
+    text = table.concat(chars):match("^(.-)%s*$")
+    return text ~= "" and text or nil
+end
+
+function WR:StartTextRoll(text)
+    local cleaned = CleanRollText(text)
+    if cleaned then self:StartRoll({ kind = "text", value = cleaned }) end
+end
+
+function WR:CreateRollOnBox()
+    local f = CreateFrame("Frame", "WeightedRollRollOn", UIParent, BACKDROP_TEMPLATE)
+    f:SetSize(300, 80)
+    f:SetPoint("CENTER", 0, 120)
+    f:SetFrameStrata("DIALOG")
+    f:SetToplevel(true)
+    f:SetMovable(true)
+    f:EnableMouse(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    f:SetClampedToScreen(true)
+    SkinWindow(f, "Rolling on...")
+    tinsert(UISpecialFrames, "WeightedRollRollOn") -- Escape closes it
+
+    local edit = CreateFrame("EditBox", nil, f, "InputBoxTemplate")
+    edit:SetSize(256, 22)
+    edit:SetPoint("BOTTOM", 0, 14)
+    edit:SetAutoFocus(false)
+    edit:SetMaxLetters(ROLL_TEXT_MAX)
+    edit:SetScript("OnEnterPressed", function(self)
+        local text = self:GetText()
+        f:Hide()
+        WR:StartTextRoll(text)
+    end)
+    edit:SetScript("OnEscapePressed", function() f:Hide() end)
+    f:SetScript("OnHide", function() edit:ClearFocus() end)
+    f.edit = edit
+    f:Hide()
+    self.rollOnBox = f
+    return f
+end
+
+function WR:ShowRollOnBox()
+    local f = self.rollOnBox or self:CreateRollOnBox()
+    f.edit:SetText("")
+    f:Show()
+    f:Raise()
+    f.edit:SetFocus()
 end
 
 ---------------------------------------------------------------------------
@@ -1429,9 +1753,11 @@ function WR:CreateMinimapButton()
     b:SetScript("OnClick", function(_, button)
         if IsShiftKeyDown() then
             WR:OpenOptions()
-        elseif button == "RightButton" then
+        elseif IsControlKeyDown() then
             local f = WR.frame
             if f and f:IsShown() then f:Hide() else WR:ShowResults() end
+        elseif button == "RightButton" then
+            WR:ShowRollOnBox()
         else
             WR:StartRoll()
         end
@@ -1452,8 +1778,9 @@ function WR:CreateMinimapButton()
         GameTooltip:SetOwner(self, "ANCHOR_LEFT")
         GameTooltip:AddLine(TitleWithVersion())
         GameTooltip:AddLine("Your penalty: " .. (PenaltyText(PenaltyFor(Me())) or "none"), 1, 1, 1)
-        GameTooltip:AddLine("|cff00ff00Left-click|r to roll for the group")
-        GameTooltip:AddLine("|cff00ff00Right-click|r to show results")
+        GameTooltip:AddLine("|cff00ff00Left-click|r for a Chest roll")
+        GameTooltip:AddLine("|cff00ff00Right-click|r to roll on something you type")
+        GameTooltip:AddLine("|cff00ff00Ctrl-click|r to show results")
         GameTooltip:AddLine("|cff00ff00Shift-click|r to open options")
         GameTooltip:AddLine("|cff00ff00Drag|r to move")
         GameTooltip:Show()
@@ -1513,14 +1840,129 @@ end
 
 function WR:RestoreDefaultOptions()
     for key in pairs(OPTION_BY_KEY) do DB[key] = DEFAULTS[key] end
+    DB.clickMods, DB.clickButton = DEFAULTS.clickMods, DEFAULTS.clickButton
     self:SetMinimapShown(true)
     self:RefreshResults()
     self:RefreshOptions()
 end
 
 ---------------------------------------------------------------------------
+-- Item roll hotkey: a modified click on an item (bags, loot window,
+-- character pane, chat links...) or a key binding while hovering one.
+---------------------------------------------------------------------------
+
+-- Modifier choices, in the order the options button cycles through them.
+local CLICK_MODS = {
+    { key = "CTRL-SHIFT", label = "Ctrl+Shift" },
+    { key = "ALT", label = "Alt" },
+    { key = "CTRL", label = "Ctrl" },
+    { key = "SHIFT", label = "Shift" },
+    { key = "ALT-CTRL", label = "Alt+Ctrl" },
+    { key = "ALT-SHIFT", label = "Alt+Shift" },
+    { key = "ALT-CTRL-SHIFT", label = "Alt+Ctrl+Shift" },
+    { key = "NONE", label = "Off" },
+}
+local CLICK_BUTTONS = {
+    { key = "LeftButton", label = "Left-click" },
+    { key = "RightButton", label = "Right-click" },
+}
+local CLICK_DEBOUNCE = 0.3 -- one click can reach the hook more than once
+
+-- The modifiers held right now, as "ALT-CTRL-SHIFT" (in that order) or "NONE".
+local function ModsDown()
+    local parts = {}
+    if IsAltKeyDown() then parts[#parts + 1] = "ALT" end
+    if IsControlKeyDown() then parts[#parts + 1] = "CTRL" end
+    if IsShiftKeyDown() then parts[#parts + 1] = "SHIFT" end
+    return #parts > 0 and table.concat(parts, "-") or "NONE"
+end
+
+local function IsItemLink(link)
+    return type(link) == "string" and not IsSecret(link) and link:find("|Hitem:", 1, true) ~= nil
+end
+
+function WR:StartItemRoll(link)
+    local now = GetTime()
+    if self.lastItemClick and now - self.lastItemClick < CLICK_DEBOUNCE then return end
+    self.lastItemClick = now
+    self:StartRoll({ kind = "item", value = link })
+end
+
+-- Runs after the game's own HandleModifiedItemClick, so whatever the click
+-- already does in that window still happens; the options only offer
+-- combinations that do nothing else.
+function WR:OnItemClick(link)
+    if not DB or DB.clickMods == "NONE" or not IsItemLink(link) then return end
+    if ModsDown() ~= DB.clickMods or GetMouseButtonClicked() ~= DB.clickButton then return end
+    self:StartItemRoll(link)
+end
+
+function WR:HookItemClicks()
+    if self.itemClickHooked or not HandleModifiedItemClick then return end
+    self.itemClickHooked = true
+    hooksecurefunc("HandleModifiedItemClick", function(link) WR:OnItemClick(link) end)
+end
+
+-- Key binding (Esc > Key Bindings > AddOns > Weighted Roll): roll for the
+-- item in the tooltip that's showing.
+BINDING_HEADER_WEIGHTEDROLL = "Weighted Roll"
+BINDING_NAME_WEIGHTEDROLL_HOVERED = "Roll for hovered item"
+
+function WeightedRoll_RollHovered()
+    local link
+    if GameTooltip:IsShown() then
+        if TooltipUtil and TooltipUtil.GetDisplayedItem then
+            link = select(2, TooltipUtil.GetDisplayedItem(GameTooltip))
+        else
+            link = select(2, GameTooltip:GetItem())
+        end
+    end
+    if not IsItemLink(link) then
+        Print("Hover over an item first.")
+        return
+    end
+    WR:StartItemRoll(link)
+end
+
+local function ChoiceLabel(list, key)
+    for _, c in ipairs(list) do
+        if c.key == key then return c.label end
+    end
+    return list[1].label
+end
+
+-- A button that steps through `list` (left-click forward, right-click back)
+-- and stores the choice in DB[dbKey].
+local function CreateCycleButton(parent, list, dbKey, width)
+    local b = CreateButton(parent, "", width, nil)
+    b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+    b:SetScript("OnClick", function(self, button)
+        local i = 1
+        for n, c in ipairs(list) do
+            if c.key == DB[dbKey] then i = n end
+        end
+        i = (button == "RightButton") and (i - 2) % #list + 1 or i % #list + 1
+        DB[dbKey] = list[i].key
+        self:Refresh()
+    end)
+    function b:Refresh() self:SetText(ChoiceLabel(list, DB[dbKey])) end
+    return b
+end
+
+---------------------------------------------------------------------------
 -- Options panel (Esc > Options > AddOns > Weighted Roll)
 ---------------------------------------------------------------------------
+
+StaticPopupDialogs["WEIGHTEDROLL_UNDO"] = {
+    text = "Undo the last roll? %s loses the win.",
+    button1 = YES,
+    button2 = NO,
+    OnAccept = function() WR:UndoLast() end,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+    preferredIndex = 3,
+}
 
 StaticPopupDialogs["WEIGHTEDROLL_RESET"] = {
     text = "Reset everyone's weights? This clears every penalty for the whole group.",
@@ -1668,8 +2110,29 @@ function WR:CreateOptionsPanel()
     minimap:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", -4, -6)
     self.minimapCheck = minimap
 
+    local hotkey = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    hotkey:SetPoint("TOPLEFT", minimap, "BOTTOMLEFT", 0, -18)
+    hotkey:SetText("Item roll hotkey")
+
+    local mods = CreateCycleButton(panel, CLICK_MODS, "clickMods", 130)
+    mods:SetPoint("TOPLEFT", hotkey, "BOTTOMLEFT", 4, -8)
+    local plus = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
+    plus:SetPoint("LEFT", mods, "RIGHT", 6, 0)
+    plus:SetText("+")
+    local button = CreateCycleButton(panel, CLICK_BUTTONS, "clickButton", 110)
+    button:SetPoint("LEFT", plus, "RIGHT", 6, 0)
+    self.hotkeyButtons = { mods, button }
+
+    local hotkeyTip = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+    hotkeyTip:SetPoint("TOPLEFT", mods, "BOTTOMLEFT", -4, -6)
+    hotkeyTip:SetWidth(580)
+    hotkeyTip:SetJustifyH("LEFT")
+    hotkeyTip:SetTextColor(0.7, 0.7, 0.7)
+    hotkeyTip:SetText("Hover over an item and use this click to roll for it (click the buttons to change it; "
+        .. "right-click goes back). You can also bind a key: Esc > Key Bindings > AddOns > Weighted Roll.")
+
     local loot = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    loot:SetPoint("TOPLEFT", minimap, "BOTTOMLEFT", 0, -18)
+    loot:SetPoint("TOPLEFT", hotkeyTip, "BOTTOMLEFT", 0, -18)
     loot:SetText("Game loot rolls (Need / Greed)")
 
     local lootIntro = panel:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
@@ -1706,6 +2169,7 @@ function WR:RefreshOptions()
     if not self.optionsPanel or not self.optionsPanel:IsVisible() then return end
     for _, row in ipairs(self.optionRows) do row:Refresh() end
     self.minimapCheck:SetChecked(not DB.hideMinimap)
+    for _, b in ipairs(self.hotkeyButtons) do b:Refresh() end
 end
 
 function WR:OpenOptions()
@@ -1737,6 +2201,7 @@ local SIM_PLAYERS = {
     { name = "Sim Dace", wins = 0 },
 }
 local SIM_LOG_MAX = 300
+local SIM_SUBJECT = { kind = "chest" } -- simulated rolls are always Chest rolls
 
 local function SimRoster()
     local roster = { [Me()] = true }
@@ -1795,7 +2260,7 @@ function WR:SimStart()
     self:SimStartRound(SimRoster(), {})
 end
 
-function WR:SimStartRound(roster, rounds)
+function WR:SimStartRound(roster, rounds, kinds)
     local sim = self.sim
     sim.counter = sim.counter + 1
     local id = "sim" .. sim.counter
@@ -1807,17 +2272,22 @@ function WR:SimStartRound(roster, rounds)
         for _, e in ipairs(sim.rollLog) do
             if roster[e.name] and not early[e.name] and now - e.time <= EARLY_ROLL_SECONDS then
                 local penalty = PenaltyFor(e.name, sim.wins)
-                early[e.name] = { roll = e.roll, penalty = penalty, score = e.roll - penalty }
+                early[e.name] = { roll = e.roll, penalty = penalty, score = e.roll - penalty, kind = "G" }
             end
         end
     end
     wipe(sim.rollLog)
 
-    local s = { id = id, roster = roster, results = early, passed = {}, idle = {}, rounds = rounds }
+    -- `keep`: early rollers with the addon who still have to say Need, Greed or Pass.
+    local s = { id = id, roster = roster, results = early, passed = {}, idle = {}, rounds = rounds,
+                kinds = kinds, keep = {} }
     sim.session = s
 
     self:SimLog(" ")
     self:SimLog(#rounds == 0 and "|cff33ff99You click Roll.|r" or ("|cff33ff99Tie-break " .. #rounds .. " starts.|r"))
+    if #rounds == 0 then
+        self:SimChat(function() WR:Say("[Weighted Roll] " .. SubjectTitle(SIM_SUBJECT)) end)
+    end
 
     local earlyNames = {}
     for name in pairs(early) do earlyNames[#earlyNames + 1] = name end
@@ -1830,21 +2300,27 @@ function WR:SimStartRound(roster, rounds)
 
     local seconds = DB.timeout
     if #rounds == 0 then
-        if not early[Me()] then self:ShowGreedPopup(id, Me(), self:PopupSeconds(), true) end
-        -- Addon users get the popup; everyone else is asked to /roll, and the
-        -- round waits longer for them, like a real one.
+        self:ShowGreedPopup(id, Me(), self:PopupSeconds(), true, SIM_SUBJECT, early[Me()] and early[Me()].roll)
+        -- Addon users get the popup (early rollers to say how their kept roll
+        -- counts); everyone else is asked to /roll, and the round waits
+        -- longer for them, like a real one.
         local popups, manual = {}, {}
         for name in pairs(roster) do
-            if not early[name] then
-                if SimHasAddon(sim, name) then popups[#popups + 1] = name else manual[#manual + 1] = name end
+            if SimHasAddon(sim, name) then
+                popups[#popups + 1] = name
+                if early[name] then s.keep[name] = true end
+            elseif not early[name] then
+                manual[#manual + 1] = name
             end
         end
         table.sort(popups)
         table.sort(manual)
         if #popups > 0 then
             local names = {}
-            for i, name in ipairs(popups) do names[i] = (name == Me()) and "you" or Short(name) end
-            self:SimLog("|cff888888Greed / Pass popup opens for: " .. table.concat(names, ", ") .. "|r")
+            for i, name in ipairs(popups) do
+                names[i] = ((name == Me()) and "you" or Short(name)) .. (early[name] and " (kept roll)" or "")
+            end
+            self:SimLog("|cff888888Need / Greed / Pass popup opens for: " .. table.concat(names, ", ") .. "|r")
         end
         if #manual > 0 then
             seconds = math.max(DB.timeout, DB.wait)
@@ -1893,15 +2369,21 @@ function WR:SimPopupsRanOut(id)
     if not s or s.id ~= id or #s.rounds > 0 then return end
     local names = {}
     for name in pairs(s.roster) do
-        if name ~= Me() and SimHasAddon(sim, name) and not s.results[name] and not s.passed[name] then
+        if name ~= Me() and SimHasAddon(sim, name)
+            and (s.keep[name] or (not s.results[name] and not s.passed[name])) then
             names[#names + 1] = name
         end
     end
     table.sort(names)
     for _, name in ipairs(names) do
-        s.passed[name] = true
         s.idle[name] = nil
-        self:SimLog(Short(name) .. "'s popup ran out, which counts as a pass.")
+        if s.keep[name] then
+            s.keep[name] = nil
+            self:SimLog(Short(name) .. "'s popup ran out; their kept roll counts as Greed.")
+        else
+            s.passed[name] = true
+            self:SimLog(Short(name) .. "'s popup ran out, which counts as a pass.")
+        end
     end
     self:SimRefresh()
     self:SimCheckDone(id)
@@ -1918,11 +2400,12 @@ function WR:SimSetAddon(name, on)
 end
 
 -- Records a roll if it counts; returns the result, or nil if it doesn't.
-function WR:SimRecord(id, name, roll)
+function WR:SimRecord(id, name, roll, kind)
     local s = self.sim.session
     if not s or s.id ~= id or not s.roster[name] or s.results[name] or s.passed[name] then return nil end
+    if s.kinds then kind = s.kinds[name] end
     local penalty = PenaltyFor(name, self.sim.wins)
-    local r = { roll = roll, penalty = penalty, score = roll - penalty }
+    local r = { roll = roll, penalty = penalty, score = roll - penalty, kind = kind or "G" }
     s.results[name] = r
     s.idle[name] = nil
     return r
@@ -1932,31 +2415,48 @@ end
 -- holds it open until the timer runs out, like a real round.
 function WR:SimCheckDone(id)
     local s = self.sim.session
-    if not s or s.id ~= id then return end
+    if not s or s.id ~= id or next(s.keep) then return end
     for name in pairs(s.roster) do
         if not s.results[name] and not s.passed[name] then return end
     end
     self:SimFinish(id)
 end
 
--- A simulated player does something. action: "greed", "pass", "roll", "nothing".
+-- A simulated player does something. action: "need", "greed", "pass", "roll", "nothing".
 function WR:SimAction(name, action)
     local sim = self.sim
     local s = sim.session
     local open = s and s.roster[name] and not s.results[name] and not s.passed[name]
     -- Only addon users get the popup, and only in the first round.
     local popup = open and #s.rounds == 0 and SimHasAddon(sim, name)
+    -- An early roller's popup asks how their kept roll counts.
+    local kept = s and s.keep[name]
 
-    if action == "greed" then
-        if not popup then return end
-        local roll = math.random(1, ROLL_MAX)
-        local r = self:SimRecord(s.id, name, roll)
-        self:SimLog(Short(name) .. " clicks Greed and rolls " .. roll .. ScoreNote(r))
+    if action == "need" or action == "greed" then
+        local kind, label = (action == "need") and "N" or "G", (action == "need") and "Need" or "Greed"
+        if kept then
+            s.keep[name] = nil
+            s.results[name].kind = kind
+            s.idle[name] = nil
+            self:SimLog(string.format("%s clicks %s, keeping their roll %d.", Short(name), label, s.results[name].roll))
+        elseif popup then
+            local roll = math.random(1, ROLL_MAX)
+            local r = self:SimRecord(s.id, name, roll, kind)
+            self:SimLog(Short(name) .. " clicks " .. label .. " and rolls " .. roll .. ScoreNote(r))
+        else
+            return
+        end
     elseif action == "pass" then
-        if not popup then return end
+        if kept then
+            s.keep[name], s.results[name] = nil, nil
+            self:SimLog(Short(name) .. " clicks Pass, withdrawing their roll.")
+        elseif popup then
+            self:SimLog(Short(name) .. " clicks Pass.")
+        else
+            return
+        end
         s.passed[name] = true
         s.idle[name] = nil
-        self:SimLog(Short(name) .. " clicks Pass.")
     elseif action == "roll" then
         local roll = math.random(1, ROLL_MAX)
         local line = string.format("%s types /roll: rolls %d (1-%d)", Short(name), roll, ROLL_MAX)
@@ -1973,9 +2473,11 @@ function WR:SimAction(name, action)
         end
         self:SimLog(line)
     elseif action == "nothing" then
-        if not open or s.idle[name] then return end
+        if not (open or kept) or s.idle[name] then return end
         s.idle[name] = true
-        if popup then
+        if kept then
+            self:SimLog(Short(name) .. " does nothing. Their popup will run out, and their kept roll counts as Greed.")
+        elseif popup then
             self:SimLog(Short(name) .. " does nothing. Their popup will run out, which counts as a pass.")
         else
             self:SimLog(Short(name) .. " does nothing. The round waits for the timer.")
@@ -1986,13 +2488,27 @@ function WR:SimAction(name, action)
     if s then self:SimCheckDone(s.id) end
 end
 
--- Your answer to the simulated Greed / Pass popup.
-function WR:SimAnswerMine(id, greed, timedOut)
+-- Your answer to the simulated popup: `choice` "N", "G" or nil (Pass).
+function WR:SimAnswerMine(id, choice, timedOut, kept)
     local s = self.sim and self.sim.session
-    if not s or s.id ~= id or s.results[Me()] or s.passed[Me()] then return end
-    if greed then
+    if not s or s.id ~= id then return end
+    local label = (choice == "N") and "Need" or "Greed"
+    if s.keep[Me()] then
+        s.keep[Me()] = nil
+        if choice or timedOut then
+            s.results[Me()].kind = choice or "G"
+            self:SimLog(timedOut and "Your popup ran out; your kept roll counts as Greed."
+                or string.format("You click %s, keeping your roll %d.", label, s.results[Me()].roll))
+        else
+            s.results[Me()] = nil
+            s.passed[Me()] = true
+            self:SimLog("You click Pass, withdrawing your roll.")
+        end
+    elseif s.results[Me()] or s.passed[Me()] then
+        return
+    elseif choice then
         local roll = math.random(1, ROLL_MAX)
-        self:SimLog("You click Greed and roll " .. roll .. ScoreNote(self:SimRecord(id, Me(), roll)))
+        self:SimLog("You click " .. label .. " and roll " .. roll .. ScoreNote(self:SimRecord(id, Me(), roll, choice)))
     else
         s.passed[Me()] = true
         self:SimLog(timedOut and "Your popup ran out, which counts as a pass." or "You click Pass.")
@@ -2014,11 +2530,12 @@ function WR:SimFinish(id, timedOut)
     local list, rounds = round.list, s.rounds
     rounds[#rounds + 1] = round
 
-    if list[2] and list[2].score == list[1].score then
-        local tied, names = {}, {}
+    if list[2] and list[2].kind == list[1].kind and list[2].score == list[1].score then
+        local tied, names, kinds = {}, {}, {}
         for _, r in ipairs(list) do
-            if r.score == list[1].score then
+            if r.kind == list[1].kind and r.score == list[1].score then
                 tied[r.name] = true
+                kinds[r.name] = r.kind
                 names[#names + 1] = Short(r.name)
             end
         end
@@ -2028,7 +2545,7 @@ function WR:SimFinish(id, timedOut)
                 WR:Say(string.format("[Weighted Roll] %s tied with %d. Re-rolling them...",
                     table.concat(names, " and "), list[1].score))
             end)
-            self:SimStartRound(tied, rounds)
+            self:SimStartRound(tied, rounds, kinds)
             return
         end
     end
@@ -2039,7 +2556,7 @@ function WR:SimFinish(id, timedOut)
         sim.wins[winner.name] = (sim.wins[winner.name] or 0) + 1
         leveled = self:Normalize(SimRoster(), sim.wins)
     end
-    local last = { rounds = rounds, winner = winner, leveled = leveled }
+    local last = { rounds = rounds, winner = winner, leveled = leveled, subject = SIM_SUBJECT }
 
     local function add(line) WR:SimLog(line) end
     self:SimLog(" ")
@@ -2060,15 +2577,20 @@ function WR:SimEndNow()
 end
 
 local SIM_ACTIONS = {
-    { key = "greed", label = "Greed", width = 58,
-      tip = "Clicks Greed on the popup. Needs the addon box ticked; first round only." },
-    { key = "pass", label = "Pass", width = 52,
-      tip = "Clicks Pass on the popup. Needs the addon box ticked; first round only." },
-    { key = "roll", label = "/roll", width = 52,
+    { key = "need", label = "Need", width = 46,
+      tip = "Clicks Need on the popup. Needs the addon box ticked; first round only. After an early /roll, "
+          .. "it keeps that roll as Need." },
+    { key = "greed", label = "Greed", width = 50,
+      tip = "Clicks Greed on the popup. Needs the addon box ticked; first round only. After an early /roll, "
+          .. "it keeps that roll as Greed." },
+    { key = "pass", label = "Pass", width = 44,
+      tip = "Clicks Pass on the popup. Needs the addon box ticked; first round only. After an early /roll, "
+          .. "it withdraws that roll." },
+    { key = "roll", label = "/roll", width = 44,
       tip = "Types /roll in chat. It counts whether or not they have the addon. Before you click Roll, it counts "
           .. "if you click Roll within " .. EARLY_ROLL_SECONDS .. " seconds. Without the addon, they have to /roll "
           .. "again in a tie-break." },
-    { key = "nothing", label = "Nothing", width = 68,
+    { key = "nothing", label = "Nothing", width = 60,
       tip = "Never answers. With the addon, their popup runs out and counts as a pass. Without it, the round "
           .. "waits for the timer and lists them under No roll." },
 }
@@ -2094,7 +2616,7 @@ function WR:CreateSimFrame()
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         GameTooltip:SetText("Click Roll")
         GameTooltip:AddLine("Starts a simulated roll, the same as clicking the minimap dice. "
-            .. "Your Greed / Pass popup opens; your real weights don't change.", 1, 1, 1, true)
+            .. "Your Need / Greed / Pass popup opens; your real weights don't change.", 1, 1, 1, true)
         GameTooltip:Show()
     end)
     start:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -2120,7 +2642,7 @@ function WR:CreateSimFrame()
     headDo:SetPoint("TOPLEFT", 206, -82)
     headDo:SetText("Do")
     local headNow = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    headNow:SetPoint("TOPLEFT", 460, -82)
+    headNow:SetPoint("TOPLEFT", 472, -82)
     headNow:SetText("This round")
 
     -- One row for you, then one per made-up player.
@@ -2138,7 +2660,7 @@ function WR:CreateSimFrame()
         row.check:SetScript("OnEnter", function(self)
             GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
             GameTooltip:SetText("Has the addon")
-            GameTooltip:AddLine(name and ("Ticked: " .. Short(name) .. " gets the Greed / Pass popup and re-rolls by "
+            GameTooltip:AddLine(name and ("Ticked: " .. Short(name) .. " gets the Need / Greed / Pass popup and re-rolls by "
                 .. "themselves in a tie-break. Unticked: they're asked to /roll. Can't change during a roll.")
                 or "You always have it.", 1, 1, 1, true)
             GameTooltip:Show()
@@ -2174,11 +2696,11 @@ function WR:CreateSimFrame()
         else
             local hint = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
             hint:SetPoint("TOPLEFT", 206, y - 6)
-            hint:SetText("Answer with the Greed / Pass popup")
+            hint:SetText("Answer with the Need / Greed / Pass popup")
         end
         row.state = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-        row.state:SetPoint("TOPLEFT", 460, y - 5)
-        row.state:SetWidth(120)
+        row.state:SetPoint("TOPLEFT", 472, y - 5)
+        row.state:SetWidth(110)
         row.state:SetJustifyH("LEFT")
         row.state:SetWordWrap(false)
         f.rows[i] = row
@@ -2220,7 +2742,9 @@ local function SimState(sim, name)
         local r = s.results[name]
         if r then
             local pt = PenaltyText(r.penalty)
+            if s.keep[name] then return "|cffffd100kept " .. r.roll .. ", choosing...|r" end
             return "|cff00ff00" .. r.score .. "|r" .. (pt and ("  |cff888888(" .. r.roll .. pt .. ")|r") or "")
+                .. (r.kind == "N" and " |cff40c0ffNeed|r" or "")
         end
         if s.passed[name] then return "|cff888888passed|r" end
         if s.idle[name] then return "|cff888888doing nothing|r" end
@@ -2259,10 +2783,11 @@ function WR:SimRefresh()
             row.check:SetChecked(hasAddon)
             if s then row.check:Disable() else row.check:Enable() end
             local open = s and s.roster[name] and not s.results[name] and not s.passed[name]
-            local popup = open and #s.rounds == 0 and hasAddon
+            local kept = s and s.keep[name]
+            local popup = (open and #s.rounds == 0 and hasAddon) or kept
             for key, b in pairs(row.buttons) do
-                local on = (key == "roll") or (key == "nothing" and open and not s.idle[name])
-                    or ((key == "greed" or key == "pass") and popup)
+                local on = (key == "roll") or (key == "nothing" and (open or kept) and not s.idle[name])
+                    or ((key == "need" or key == "greed" or key == "pass") and popup)
                 if on then b:Enable() else b:Disable() end
             end
         end
@@ -2392,6 +2917,10 @@ SlashCmdList.WEIGHTEDROLL = function(input)
     local cmd, arg = (input or ""):lower():match("^%s*(%S*)%s*(.-)%s*$")
     if cmd == "" or cmd == "roll" then
         WR:StartRoll()
+    elseif cmd == "on" then
+        -- The text keeps its case: take it from the input as typed.
+        local text = (input or ""):match("^%s*%S+%s+(.-)%s*$")
+        if text and text ~= "" then WR:StartTextRoll(text) else WR:ShowRollOnBox() end
     elseif cmd == "show" then
         WR:ShowResults()
     elseif cmd == "reset" then
@@ -2409,7 +2938,8 @@ SlashCmdList.WEIGHTEDROLL = function(input)
         Print("Minimap button " .. (DB.hideMinimap and "hidden" or "shown") .. ".")
     else
         Print("Commands:")
-        Print("/wr  or  /wr roll - roll for the group")
+        Print("/wr  or  /wr roll - Chest roll for the group")
+        Print("/wr on <text> - roll on something you name (no text opens a box)")
         Print("/wr show - show the results window")
         Print("/wr options - open the options panel (also in Esc > Options > AddOns)")
         Print("/wr changelog - show what's new in each version")
@@ -2465,6 +2995,7 @@ WR:SetScript("OnEvent", function(self, event, ...)
         self:CreateMinimapButton()
         self:CreateOptionsPanel()
         self:HookEditMode()
+        self:HookItemClicks()
         self:CheckChangelog(self.freshInstall)
     elseif event == "PLAYER_ENTERING_WORLD" then
         -- Versions before 3.0 talked over a hidden "WRoll<number>" channel.
