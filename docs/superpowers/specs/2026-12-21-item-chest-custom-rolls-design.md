@@ -205,6 +205,38 @@ select need or greed").
   Need or Greed.
 - `self.last` keeps the subject, so `/wr show` shows it.
 
+### Undo last roll
+- The results popup gets an **Undo last roll** button next to "Reset
+  everyone's weights".
+- **Who can undo (user's choice):** only the player who started that roll.
+  They already hold its results (`self.last`), so no new message type is
+  needed.
+- **Reverse the change instead of restoring a snapshot.**
+  - `Finish` saves `undo = { id, winner, leveled, roster }` on `self.last`.
+    `roster` is the names that were normalized.
+  - Undo first gives the removed shared level back: `+leveled` to each name
+    from `roster` that is still in the group.
+  - Then it takes one win off the winner, if the winner is still in the
+    group. Zero is stored as nil, as elsewhere.
+  - Reversing means anything that changed in between survives, such as a
+    game loot win or a member leaving.
+- **Only the group's latest weighted roll, and only once.**
+  - The button is enabled only while `self.last.undo` exists.
+  - The undo record is cleared when the undo is done.
+  - It is also cleared when a new roll starts: ours, or a REQ from anyone
+    else.
+  - A roll with no winner (everyone passed, nobody rolled, still tied after
+    the re-rolls) has no undo record, so the button is greyed out.
+- **Undo syncs to the group** with `SendWeights("STA", …)`, the same as
+  `Finish` does.
+- It posts `[Weighted Roll] <me> undid the last roll (<subject>, won by
+  <winner>).` with `Say`.
+- The results popup marks that roll as "|cff888888(undone)|r" and refreshes
+  the penalty lines.
+- Game loot-roll wins aren't covered, since each client counts those on its
+  own.
+- Not in the simulator.
+
 ### Simulator
 - The simulator's own popup gets Need, which is the same popup.
 - Each made-up player gets **Need** and **Greed** actions in place of the
@@ -216,7 +248,7 @@ select need or greed").
 - Update the README:
   - How it works.
   - The controls table: minimap actions and `/wr on`.
-  - Options: the hotkey row.
+  - Options: the hotkey row, and the Undo last roll button.
   - A note that everyone must update.
 - Update the TOC Notes line.
 - Add a CHANGELOG.md and `Changelog.lua` entry.
